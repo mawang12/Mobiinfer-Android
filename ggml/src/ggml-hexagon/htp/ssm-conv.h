@@ -29,6 +29,8 @@ struct htp_ssm_conv_kernel_params {
 
     uint32_t flags;
     int8_t   tree_parent[8];
+    uint32_t n_t_tile;
+    uint32_t n_t_blocks;
 };
 
 struct htp_ssm_conv_vtcm_layout {

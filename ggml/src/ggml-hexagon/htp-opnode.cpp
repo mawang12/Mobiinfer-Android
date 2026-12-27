@@ -217,6 +217,8 @@ static std::string format_kernel_params(const htp_opnode & node) {
             path = "hvx-flat";
         } else if (type == HTP_MM_KERNEL_HVX_QUANT_ROW || type == HTP_MM_KERNEL_HVX_QUANT_BLOCK) {
             path = "hvx-tiled";
+        } else if (type == HTP_MM_KERNEL_HVX_SMALLK) {
+            path = "hvx-smallk";
         }
         snprintf(str, max_size, "%s nhvx %u vtcm %u", path, (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
     } else if (node.opcode == HTP_OP_FLASH_ATTN_EXT) {

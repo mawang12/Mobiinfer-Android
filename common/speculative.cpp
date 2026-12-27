@@ -1179,15 +1179,24 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     bool is_mrope = false;
 
-    // draft-dspark: the draft carries a Markov head and uses an anchor-first block layout
+    // draft-dspark: the draft carries a Markov head and uses an anchor-first or bonus-anchor block layout
     int32_t selector_top_k = 0;
     const bool is_dspark;
+    bool sample_from_anchor = false;
+    bool has_markov_context = false;
+    bool has_ctx_mix        = false;
 
     const int32_t * target_layer_ids   = nullptr; // model_dft's extract layer indices
     uint32_t        target_layer_ids_n = 0;
 
     // scratch buffer for concatenated target features [n_tokens, n_embd_enc]
     std::vector<float> features_buf;
+
+    // Inkling2 DSpark RNN Markov head: ring buffer of f_rnn context states per sequence
+    int32_t                ctx_rows = 0;
+    std::vector<float>     ctx_embd; // [n_seq, ctx_rows, n_embd_dec]
+    std::vector<llama_pos> ctx_pos;  // [n_seq, ctx_rows]
+    std::vector<float>     block_state;
 
     // dynamic adaptive speculative length / confidence state (non-A4 DFlash2 / DSpark)
     common_speculative_adaptive_config              adapt_cfg;
@@ -1401,17 +1410,36 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
         mask_token_id = llama_vocab_mask(llama_model_get_vocab(model_dft));
 
+        has_markov_context = is_dspark && llama_model_dflash_has_markov_context(model_dft);
+        has_ctx_mix        = llama_model_dflash_has_ctx_mix(model_dft);
+
+        sample_from_anchor = is_dspark && !has_markov_context;
+        if (is_dspark) {
+            char sfa_buf[32] = {};
+            if (llama_model_meta_val_str(model_dft, "dflash.sample_from_anchor", sfa_buf, sizeof(sfa_buf)) >= 0) {
+                sample_from_anchor = !(std::strcmp(sfa_buf, "false") == 0 || std::strcmp(sfa_buf, "0") == 0);
+            }
+        }
+
+        if (has_markov_context) {
+            ctx_rows = std::max<int32_t>(block_size + 1, 32);
+            ctx_embd.assign((size_t) n_seq * (size_t) ctx_rows * (size_t) n_embd_dec, 0.0f);
+            ctx_pos .assign((size_t) n_seq * (size_t) ctx_rows, -1);
+        }
+
         LOG_INF("%s: adding speculative implementation '%s'\n", __func__, common_speculative_type_to_str(type).c_str());
         LOG_INF("%s: - n_max=%d, n_min=%d, p_min=%.2f\n", __func__, this->params.n_max, this->params.n_min, this->params.p_min);
-        LOG_INF("%s: - block_size=%d, causal_attn=%d, mask_token_id=%d, n_extract=%u\n",
-                __func__, block_size, causal_attn ? 1 : 0, mask_token_id, target_layer_ids_n);
+        LOG_INF("%s: - block_size=%d, causal_attn=%d, mask_token_id=%d, n_extract=%u, sample_from_anchor=%d, has_markov_context=%d, has_ctx_mix=%d\n",
+                __func__, block_size, causal_attn ? 1 : 0, mask_token_id, target_layer_ids_n,
+                sample_from_anchor ? 1 : 0, has_markov_context ? 1 : 0, has_ctx_mix ? 1 : 0);
         if (const std::string cfg_summary = rt_cfg.format_summary(); !cfg_summary.empty()) {
             LOG_INF("[spec-cfg] %s\n", cfg_summary.c_str());
         }
 
         // DFlash input is [id_last, <mask> * (block_size-1)]: in-place denoising yields at most
-        // block_size-1 draft tokens, DSpark yield a full block_size draft tokens
-        const int32_t n_draft_max = is_dspark ? block_size : block_size - 1;
+        // block_size-1 draft tokens; anchor-first DSpark yields a full block_size draft tokens,
+        // while bonus-anchor DSpark (sample_from_anchor=false) yields block_size-1 draft tokens.
+        const int32_t n_draft_max = (is_dspark && sample_from_anchor) ? block_size : block_size - 1;
         if (this->params.n_max > n_draft_max || this->params.n_min > n_draft_max) {
             LOG_WRN("%s: requested draft size (n_max=%d, n_min=%d) exceeds the trained block size %d -- clamping to %d\n",
                     __func__, this->params.n_max, this->params.n_min, block_size, n_draft_max);
@@ -1627,10 +1655,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
         llama_sched_reserve(ctx_tgt);
 
-        // A4 publishes aux hidden / z through the pre-norm channel for *all* block rows, but the copy
-        // length of the masked mode is n_outputs (only the head_k rows request logits) -> use the
-        // unmasked mode for A4 so every block row shows up in the channel.
-        llama_set_embeddings_pre_norm(ctx_dft, true, /*masked*/ !a4_armed && !selector_top_k);
+        // A4 publishes aux hidden / z through the pre-norm channel for *all* block rows, and
+        // Inkling2 DSpark reads f_rnn from every injected row + draw packs for all block rows ->
+        // use the unmasked mode when any of those are active.
+        llama_set_embeddings_pre_norm(ctx_dft, true, /*masked*/ !a4_armed && !selector_top_k && !has_markov_context);
         llama_set_causal_attn(ctx_dft, causal_attn);
         llama_sched_reserve(ctx_dft);
 
@@ -1787,6 +1815,36 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         llama_batch_free(batch_inject);
     }
 
+    void store_context_features(llama_seq_id seq_id, int32_t n_chunk, const llama_pos * pos_arr) {
+        if (!has_markov_context || n_chunk <= 0 || ctx_rows <= 0) {
+            return;
+        }
+        const float * state = llama_get_embeddings_pre_norm(params.ctx_dft);
+        if (!state || !llama_pre_norm_valid(params.ctx_dft)) {
+            return;
+        }
+        const llama_pos pos_min = std::max<llama_pos>(0, pos_arr[n_chunk - 1] - block_size);
+        for (int32_t i = 0; i < n_chunk; ++i) {
+            const llama_pos pos = pos_arr[i];
+            if (pos < pos_min || pos < 0) {
+                continue;
+            }
+            const size_t slot = (size_t) seq_id * (size_t) ctx_rows + (size_t) (pos % ctx_rows);
+            std::memcpy(ctx_embd.data() + slot * (size_t) n_embd_dec,
+                    state + (size_t) i * (size_t) n_embd_dec,
+                    (size_t) n_embd_dec * sizeof(float));
+            ctx_pos[slot] = pos;
+        }
+    }
+
+    const float * get_context_state(llama_seq_id seq_id, llama_pos pos) const {
+        if (pos < 0 || ctx_rows <= 0) {
+            return nullptr;
+        }
+        const size_t slot = (size_t) seq_id * (size_t) ctx_rows + (size_t) (pos % ctx_rows);
+        return ctx_pos[slot] == pos ? ctx_embd.data() + slot * (size_t) n_embd_dec : nullptr;
+    }
+
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
@@ -1839,7 +1897,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
 
         const int32_t safe_ctx = common_speculative_draft_safe_ctx(params.ctx_dft);
-        const int32_t block_need = a4_armed ? a4_block_rows : (params.n_max + (is_dspark ? 0 : 1));
+        const int32_t block_need = a4_armed ? a4_block_rows : (params.n_max + ((is_dspark && sample_from_anchor) ? 0 : 1));
         const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(params.ctx_dft), seq_id);
         if (ctx_guard_suspended[seq_id]) {
             if (N + block_need <= safe_ctx && pos_max >= N - 1) {
@@ -1907,7 +1965,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
         const int32_t safe_ctx = common_speculative_draft_safe_ctx(ctx_dft);
-        const int32_t block_need = a4_armed ? a4_block_rows : (this->params.n_max + (is_dspark ? 0 : 1));
+        const int32_t block_need = a4_armed ? a4_block_rows : (this->params.n_max + ((is_dspark && sample_from_anchor) ? 0 : 1));
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_batch_beg[seq_id] < 0) {
@@ -1972,9 +2030,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
                 // Fused target-feature encode (fc + output_norm_enc) + KV cache injection in one
                 // llama_decode() call, avoiding the separate llama_encode RPC, D2H readback of inp_g,
-                // CPU memcpy, and H2D re-upload. Keep the legacy 2-step path when LLAMA_Q4_RS_ROWS=1
-                // (diagnostic hash logging needs intermediate inp_g) or LLAMA_DFLASH_FUSED_INJECT=0.
-                const bool use_fused_inject = use_fused_inject_cfg;
+                // CPU memcpy, and H2D re-upload. Drafts with per-layer ctx_mix (Inkling2 DSpark)
+                // have no shared fc and always use the fused injection graph.
+                const bool use_fused_inject = has_ctx_mix || use_fused_inject_cfg;
 
                 if (use_fused_inject) {
                     llama_batch fused_batch = batch_inject;
@@ -2011,6 +2069,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         ctx_guard_suspended[seq_id] = true;
                         llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
                         break;
+                    }
+                    if (has_markov_context) {
+                        store_context_features(seq_id, n_chunk, fused_batch.pos);
                     }
                     if (media_features) {
                         LOG_INF("DSpark: fused-injected %d media target-feature rows for seq %d (%d position rows)\n",
@@ -2574,6 +2635,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
         }
 
+        block_state.clear();
+
         const int32_t safe_ctx = common_speculative_draft_safe_ctx(ctx_dft);
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -2600,6 +2663,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                                 is_dspark ? "DSpark" : "DFlash", seq_id, n, (int) dp.n_past);
                     }
                 }
+            }
+
+            // Inkling2 DSpark RNN Markov head requires the context state of the token before the block
+            const float * state = has_markov_context ? get_context_state(seq_id, n - 1) : nullptr;
+            if (has_markov_context && !state) {
+                io_step_active[seq_id]      = 0;
+                io_zero_step_active[seq_id] = 0;
+                dp.result->clear();
+                continue;
             }
 
             llama_moe_io_telemetry io_snap{};
@@ -2728,7 +2800,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
             // G2-A4: the block is [anchor, MASK x (block_rows-1)]; only the first proposal_k
             // rows are read back as candidates, the trailing rows are lookahead rows.
-            const int32_t n_block_tokens = a4_armed ? a4_block_rows : n_draft + (is_dspark ? 0 : 1);
+            const int32_t n_block_tokens = a4_armed ? a4_block_rows : n_draft + ((is_dspark && sample_from_anchor) ? 0 : 1);
             // Check suspension / safe context BEFORE mutating sampler or A4 pool/decode state.
             if (ctx_guard_suspended[seq_id] || n + n_block_tokens > safe_ctx) {
                 if (!ctx_guard_suspended[seq_id]) {
@@ -2768,6 +2840,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 // copy in llama_context::decode(), which must not exceed the tensor size.
                 const bool want_logits = !selector_top_k && (!a4_armed || i < a4_head_k);
                 common_batch_add(batch, i == 0 ? dp.id_last : mask_token_id, n + i, { seq_id }, want_logits);
+                if (state) {
+                    if (i == 0) {
+                        block_state.insert(block_state.end(), state, state + n_embd_dec);
+                    } else {
+                        // inv_temp = 0.0f selects greedy argmax inside the in-graph RNN Markov head
+                        block_state.resize(block_state.size() + (size_t) n_embd_dec, 0.0f);
+                    }
+                }
             }
         }
 
@@ -2786,6 +2866,18 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         const int64_t t_draft_io0 = io_adapt_cfg.enabled ? ggml_time_us() : 0;
         const int64_t t_draft0 = a4_timing ? ggml_time_us() : 0;
+        struct dspark_rnn_guard {
+            llama_context * ctx;
+            bool active;
+            ~dspark_rnn_guard() {
+                if (active) {
+                    llama_dspark_clear_rnn_state(ctx);
+                }
+            }
+        } rnn_guard{ctx_dft, has_markov_context && !block_state.empty()};
+        if (rnn_guard.active) {
+            llama_dspark_set_rnn_state(ctx_dft, block_state.data(), n_embd_dec, batch.n_tokens);
+        }
         int ret = llama_decode(ctx_dft, batch);
         if (a4_armed) {
             // consume the per-decode A4 marker even when the decode failed, so a later ordinary
@@ -3201,26 +3293,30 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 }
 
             } else if (is_dspark) {
-                // DSpark predicts the next token from position 0 and optionally truncates
-                // at the first position below the confidence threshold (with stricter cumulative
-                // survival gating for adaptive extension positions beyond n_base_pos).
+                // DSpark predicts the next token from position 0 (anchor-first) or position 1
+                // (bonus-anchor, e.g. Inkling2 DSpark) and optionally truncates at the first
+                // position below the confidence threshold (with stricter cumulative survival
+                // gating for adaptive extension positions beyond n_base_pos).
                 const auto & plan = adapt_plan[seq_id];
                 const float eff_p_min     = plan.p_min;
                 const float eff_p_min_ext = plan.p_min_ext;
                 const int32_t n_base_pos  = plan.n_base_pos;
-                const float * raw_conf = (eff_p_min > 0.0f || eff_p_min_ext > 0.0f || adapt_len_cfg.enabled)
+                const int32_t i_draft_beg = sample_from_anchor ? 0 : 1;
+                const float * raw_conf = (!has_markov_context &&
+                        (eff_p_min > 0.0f || eff_p_min_ext > 0.0f || adapt_len_cfg.enabled))
                     ? llama_get_embeddings_pre_norm(ctx_dft)
                     : nullptr;
                 const float * conf = (raw_conf && llama_pre_norm_valid(ctx_dft)) ? raw_conf : nullptr;
-                const int32_t lim = std::min<int32_t>(n_block_tokens, plan.n_max);
+                const int32_t lim = std::min<int32_t>(n_block_tokens, i_draft_beg + plan.n_max);
                 float cum_p = 1.0f;
                 std::vector<float> cand_probs;
                 if (adapt_len_cfg.enabled) {
-                    cand_probs.reserve((size_t) std::max<int32_t>(0, lim));
+                    cand_probs.reserve((size_t) std::max<int32_t>(0, lim - i_draft_beg));
                 }
 
-                for (int32_t i = 0; i < lim; ++i) {
+                for (int32_t i = i_draft_beg; i < lim; ++i) {
                     const int32_t idx = beg + i;
+                    const int32_t pos_out = i - i_draft_beg;
                     float p_step = -1.0f;
 
                     if (conf) {
@@ -3230,7 +3326,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         if (eff_p_min > 0.0f && c < eff_p_min) {
                             break;
                         }
-                        if (n_base_pos > 0 && i >= n_base_pos && eff_p_min_ext > 0.0f && cum_p < eff_p_min_ext) {
+                        if (n_base_pos > 0 && pos_out >= n_base_pos && eff_p_min_ext > 0.0f && cum_p < eff_p_min_ext) {
                             break;
                         }
                     }
@@ -3241,7 +3337,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
                     for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
                         LOG_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
-                                seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
+                                seq_id, k, pos_out, cur_p->data[k].id, cur_p->data[k].p,
                                 common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
                     }
 
@@ -3256,7 +3352,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 }
                 if (adapt_len_cfg.enabled && !cand_probs.empty() && cand_probs.size() == result.size()) {
                     const auto dec = common_speculative_adaptive_len_select(
-                            adapt_len_cfg, cand_probs.data(), (int32_t) cand_probs.size(), lim,
+                            adapt_len_cfg, cand_probs.data(), (int32_t) cand_probs.size(), lim - i_draft_beg,
                             /*probs_are_cumulative=*/false);
                     adapt_len_stats.record(dec);
                     if (dec.k_selected >= 0 && (size_t) dec.k_selected < result.size()) {

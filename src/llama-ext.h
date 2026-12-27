@@ -286,6 +286,16 @@ LLAMA_API int32_t llama_dflash_selector_score_step(
 // for LLM_ARCH_DFLASH embd batches (eliminates the separate llama_encode RPC & D2H/H2D roundtrip).
 LLAMA_API void llama_dflash_set_fused_inject(struct llama_context * ctx, bool enable);
 
+// Inkling2 DSpark RNN Markov head sideband state (row 0 = f_rnn [n_embd], rows 1.. = [u, inv_temp, ...]).
+LLAMA_API void llama_dspark_set_rnn_state(
+        struct llama_context * ctx_dft,
+        const float          * data,
+        int32_t                n_embd,
+        int32_t                n_rows);
+LLAMA_API void llama_dspark_clear_rnn_state(struct llama_context * ctx_dft);
+LLAMA_API bool llama_model_dflash_has_markov_context(const struct llama_model * model);
+LLAMA_API bool llama_model_dflash_has_ctx_mix       (const struct llama_model * model);
+
 // Post-verify feedback to MoE expert slot cache: demotes newly-missed experts that were
 // only requested by rejected speculative rows (> n_accepted) so they are evicted before
 // genuinely hot experts. Safe no-op on non-MoE contexts.

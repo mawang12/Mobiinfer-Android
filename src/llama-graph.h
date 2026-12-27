@@ -51,6 +51,7 @@ enum llm_ffn_op_type {
     LLM_FFN_GEGLU,
     LLM_FFN_REGLU,
     LLM_FFN_SWIGLU_OAI_MOE,
+    LLM_FFN_SITU,
 };
 
 enum llm_ffn_gate_type {
@@ -598,6 +599,30 @@ public:
     const llama_memory_hybrid_iswa_context * mctx;
 };
 
+class llm_graph_input_mem_hybrid_iswa_rel : public llm_graph_input_mem_hybrid_iswa {
+public:
+    llm_graph_input_mem_hybrid_iswa_rel(
+            const llama_cparams & cparams,
+            std::unique_ptr<llm_graph_input_attn_kv_iswa> inp_attn,
+            std::unique_ptr<llm_graph_input_rs>           inp_rs,
+            const llama_memory_hybrid_iswa_context *      mctx,
+            uint32_t                                      extent,
+            uint32_t                                      extent_swa) :
+        llm_graph_input_mem_hybrid_iswa(cparams, std::move(inp_attn), std::move(inp_rs), mctx),
+        extent(extent),
+        extent_swa(extent_swa) { }
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv, n_tokens]
+    ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv, n_tokens]
+
+    const uint32_t extent;
+    const uint32_t extent_swa;
+};
+
 class llm_graph_input_sampling : public llm_graph_input_i {
 public:
     llm_graph_input_sampling(std::map<llama_seq_id, llama_sampler *> samplers) :
@@ -706,6 +731,10 @@ struct llm_graph_params {
     // Fused DFlash feature encode (fc + output_norm_enc) + KV cache injection inside
     // decoder embd batches; participates in allow_reuse() so legacy embd batches stay distinct.
     bool    dflash_fused_inject = false;
+
+    // Inkling2 DSpark RNN Markov head sideband state; participates in allow_reuse().
+    bool    dspark_rnn_active   = false;
+    int32_t dspark_rnn_n_rows   = 0;
 
     // Skip building & extracting target embeddings_layer_inp tensors (e.g., lossless SWA-masked prefix).
     bool    embeddings_layer_inp_skip = false;
@@ -853,6 +882,8 @@ struct llm_graph_params {
             a4_aux_rows == other.a4_aux_rows &&
             a4_block_rows == other.a4_block_rows &&
             dflash_fused_inject == other.dflash_fused_inject &&
+            dspark_rnn_active == other.dspark_rnn_active &&
+            dspark_rnn_n_rows == other.dspark_rnn_n_rows &&
             embeddings_layer_inp_skip == other.embeddings_layer_inp_skip &&
             dspine_active == other.dspine_active &&
             dspine_valid_prev == other.dspine_valid_prev &&
@@ -1227,7 +1258,9 @@ struct llm_graph_context {
             ggml_tensor * sinks,   // [n_head_q]
             ggml_tensor * v_mla,   // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+            ggml_tensor * bias = nullptr,
+            ggml_tensor * bias_idxs = nullptr) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 
@@ -1357,6 +1390,15 @@ struct llm_graph_context {
                 int32_t   n_seqs,
             const llm_graph_get_rows_fn & get_state_rows = ggml_get_rows) const;
 
+    // write the last n_cols columns of conv_x [n_cols + n_seq_tokens, channels, n_seqs] into the
+    // recurrent state s at byte offset offs, populating rollback snapshots when cparams.n_rs_seq > 0
+    void build_conv_state_store(
+            llm_graph_input_rs * inp,
+            ggml_tensor * s,
+            ggml_tensor * conv_x,
+                int64_t   n_cols,
+                 size_t   offs) const;
+
     ggml_tensor * build_rwkv_token_shift_load(
         llm_graph_input_rs * inp,
         const llama_ubatch & ubatch,
@@ -1374,6 +1416,22 @@ struct llm_graph_context {
     llm_graph_input_mem_hybrid_k * build_inp_mem_hybrid_k() const;
 
     llm_graph_input_mem_hybrid_iswa * build_inp_mem_hybrid_iswa() const;
+
+    llm_graph_input_mem_hybrid_iswa_rel * build_inp_mem_hybrid_iswa_rel(
+            uint32_t extent,
+            uint32_t extent_swa) const;
+
+    ggml_tensor * build_attn(
+            llm_graph_input_mem_hybrid_iswa_rel * inp,
+            ggml_tensor * wo,
+            ggml_tensor * wo_b,
+            ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
+            ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens]
+            ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
+            ggml_tensor * bias,  // [n_bins, n_head_q, n_tokens]
+            ggml_tensor * sinks, // [n_head_q]
+                  float   kq_scale,
+                    int   il) const;
 
     //
     // pooling

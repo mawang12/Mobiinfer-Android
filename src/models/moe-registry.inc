@@ -4,3 +4,5 @@ LLAMA_MOE_MODEL(LLM_ARCH_QWEN3MOE,     llama_model_qwen3moe,     qwen3_registrat
 LLAMA_MOE_MODEL(LLM_ARCH_QWEN35MOE,    llama_model_qwen35moe,    qwen_hybrid_registration)
 LLAMA_MOE_MODEL(LLM_ARCH_QWEN4EXP,     llama_model_qwen4exp,     qwen_hybrid_registration)
 LLAMA_MOE_MODEL(LLM_ARCH_MINICPM5_MOE, llama_model_minicpm5_moe, minicpm5_moe_registration)
+LLAMA_MOE_MODEL(LLM_ARCH_INKLING2,      llama_model_inkling2,      inkling2_moe_registration)
+LLAMA_MOE_MODEL(LLM_ARCH_INKLING2_LOOP, llama_model_inkling2_loop, inkling2_moe_registration)

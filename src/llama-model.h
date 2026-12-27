@@ -580,6 +580,31 @@ struct llama_layer {
     // gemma4 layer output scale, reused for talkie embedding skip scale
     struct ggml_tensor * out_scale = nullptr;
 
+    // inkling2
+    struct ggml_tensor * attn_rel         = nullptr;
+    struct ggml_tensor * attn_rel_bias    = nullptr;
+    struct ggml_tensor * attn_q_clip      = nullptr;
+    struct ggml_tensor * attn_rel_clip    = nullptr;
+    struct ggml_tensor * attn_sink_proj   = nullptr;
+    struct ggml_tensor * attn_q_inp_norm  = nullptr;
+    struct ggml_tensor * attn_k_inp_norm  = nullptr;
+    struct ggml_tensor * attn_v_inp_norm  = nullptr;
+    struct ggml_tensor * attn_k_conv      = nullptr;
+    struct ggml_tensor * attn_v_conv      = nullptr;
+    struct ggml_tensor * attn_k_conv_proj = nullptr;
+    struct ggml_tensor * attn_v_conv_proj = nullptr;
+    struct ggml_tensor * attn_post_conv   = nullptr;
+    struct ggml_tensor * attn_res_query   = nullptr;
+    struct ggml_tensor * ffn_post_conv    = nullptr;
+    struct ggml_tensor * ffn_res_query    = nullptr;
+
+    // per-layer context K/V from mixed target features (Inkling2 DSpark)
+    struct ggml_tensor * dflash_ctx_mix         = nullptr;
+    struct ggml_tensor * dflash_ctx_norm        = nullptr;
+    struct ggml_tensor * dflash_wk_ctx          = nullptr;
+    struct ggml_tensor * dflash_wv_ctx          = nullptr;
+    struct ggml_tensor * dflash_attn_k_ctx_norm = nullptr;
+
     struct llama_layer_posnet posnet;
 
     struct llama_layer_convnext convnext;
@@ -627,11 +652,12 @@ struct llama_model {
     struct ggml_tensor * tok_norm   = nullptr;
     struct ggml_tensor * tok_norm_b = nullptr;
 
-    struct ggml_tensor * output_norm     = nullptr;
-    struct ggml_tensor * output_norm_b   = nullptr;
-    struct ggml_tensor * output          = nullptr;
-    struct ggml_tensor * output_b        = nullptr;
-    struct ggml_tensor * output_norm_enc = nullptr;
+    struct ggml_tensor * output_norm      = nullptr;
+    struct ggml_tensor * output_res_query = nullptr; // inkling2: query of the final attention-residual mix
+    struct ggml_tensor * output_norm_b    = nullptr;
+    struct ggml_tensor * output           = nullptr;
+    struct ggml_tensor * output_b         = nullptr;
+    struct ggml_tensor * output_norm_enc  = nullptr;
 
 
     // NVFP4 per-tensor scale2, input_scale for LM head
@@ -664,10 +690,16 @@ struct llama_model {
     struct ggml_tensor * d2t = nullptr;  // draft to target vocabulary mapping
 
     // dspark
-    struct ggml_tensor * dspark_markov_w1   = nullptr;
-    struct ggml_tensor * dspark_markov_w2   = nullptr;
-    struct ggml_tensor * dspark_conf_proj   = nullptr;
-    struct ggml_tensor * dspark_conf_proj_b = nullptr;
+    struct ggml_tensor * dspark_markov_w1       = nullptr;
+    struct ggml_tensor * dspark_markov_w2       = nullptr;
+    struct ggml_tensor * dspark_markov_w2_b     = nullptr;
+    struct ggml_tensor * dspark_conf_proj       = nullptr;
+    struct ggml_tensor * dspark_conf_proj_b     = nullptr;
+    struct ggml_tensor * dspark_joint_proj      = nullptr; // rnn markov head
+    struct ggml_tensor * dspark_joint_proj_b    = nullptr;
+    struct ggml_tensor * dspark_mask_embd       = nullptr; // per-slot mask embeddings
+    struct ggml_tensor * dspark_markov_ctx_mix  = nullptr; // rnn markov head: f_rnn from target features
+    struct ggml_tensor * dspark_markov_ctx_norm = nullptr;
 
     struct ggml_tensor * dflash_selector_prev   = nullptr;
     struct ggml_tensor * dflash_selector_next   = nullptr;
@@ -886,6 +918,10 @@ struct llama_model {
     virtual void load_arch_hparams(llama_model_loader & ml) = 0;
     virtual void load_arch_tensors(llama_model_loader & ml) = 0;
     virtual std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const = 0;
+
+    // physical layer count and logical-to-physical layer mapping (overridden by looped architectures such as inkling2_loop)
+    virtual int n_layer_phys() const { return (int) hparams.n_layer; }
+    virtual int layer_phys(int il) const { return il; }
 
 protected:
     llama_model_params params;

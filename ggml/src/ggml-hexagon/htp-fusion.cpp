@@ -271,6 +271,9 @@ static bool fuse_mul_mat_add(const ggml_hexagon_session * sess, htp_opnode & pre
     }
 
     const auto * orig_kparams = prev.kparams<htp_mm_kernel_params>();
+    if (orig_kparams->kernel_type == HTP_MM_KERNEL_HVX_SMALLK) {
+        return false;
+    }
     struct htp_mm_kernel_params kparams;
     if (!htp_kparams_solve_matmul_add(sess, src0, src1, src2, dst, &kparams)) {
         return false;
@@ -370,6 +373,13 @@ static bool fuse_mul_mat_nx(const ggml_hexagon_session * sess, htp_opnode & prev
 
     auto * orig_kparams = prev.kparams<htp_mm_kernel_params>();
     const auto * cur_kparams = cur.kparams<htp_mm_kernel_params>();
+
+    if (orig_kparams->kernel_type == HTP_MM_KERNEL_HVX_SMALLK ||
+        cur_kparams->kernel_type == HTP_MM_KERNEL_HVX_SMALLK ||
+        (orig_kparams->flags & HTP_MM_FLAG_PAD_K) != 0 ||
+        (cur_kparams->flags & HTP_MM_FLAG_PAD_K) != 0) {
+        return false;
+    }
 
     const bool tiled0  = ggml_hexagon_tensor_is_tiled(w0);
     const bool tiled_i = ggml_hexagon_tensor_is_tiled(w_in);
@@ -2079,7 +2089,9 @@ void htp_fusion_tag_graph(struct ggml_cgraph * graph) {
                 const ggml_tensor * sqr_kv_t = (sum_kv_t && sum_kv_t->op == GGML_OP_SUM_ROWS) ? sum_kv_t->src[0] : nullptr;
                 const ggml_tensor * o_kv_fa  = (sqr_kv_t && sqr_kv_t->op == GGML_OP_SQR) ? sqr_kv_t->src[0] : nullptr;
                 if (o_kv_fa && o_kv_fa->op == GGML_OP_FLASH_ATTN_EXT &&
+                    !ggml_flash_attn_ext_has_bias(o_kv_fa) &&
                     sqr_sk_t && sqr_sk_t->op == GGML_OP_SQR &&
+                    !(sqr_sk_t->src[0] && ggml_flash_attn_ext_has_bias(sqr_sk_t->src[0])) &&
                     node_uses_eq(o_kv_fa,  1) && node_uses_eq(sqr_kv_t, 1) && node_uses_eq(sum_kv_t, 1) &&
                     node_uses_eq(cl_kv_t,  1) && node_uses_eq(sqr_sk_t, 1) && node_uses_eq(sum_sk_t, 1) &&
                     node_uses_eq(div_t,    1) && node_uses_eq(sqrt_t,   1) && node_uses_eq(cl_w_t,   1) &&
@@ -6532,7 +6544,7 @@ static bool fuse_mul_mat_sigmoid(const ggml_hexagon_session * sess, htp_opnode &
     }
 
     const auto * kp = prev.kparams<htp_mm_kernel_params>();
-    if (kp->n_hmx != 0) {
+    if (kp->n_hmx != 0 || kp->kernel_type == HTP_MM_KERNEL_HVX_SMALLK) {
         return false;
     }
 
@@ -8320,6 +8332,12 @@ bool htp_fusion_try_fuse_fa_qsa_stats(
     const auto * kp_sk = fa_sk.kparams<htp_fa_kernel_params>();
     const auto * kp_kv = fa_kv.kparams<htp_fa_kernel_params>();
     if ((kp_sk->flags & HTP_FA_FLAG_QSA_STATS) != 0) return false;
+    if ((kp_sk->flags & HTP_FA_FLAG_INDEXED_BIAS) != 0 ||
+        (kp_kv->flags & HTP_FA_FLAG_INDEXED_BIAS) != 0 ||
+        (fa_sk.inputs.size() > 6 && fa_sk.inputs[6] != nullptr) ||
+        (fa_kv.inputs.size() > 6 && fa_kv.inputs[6] != nullptr)) {
+        return false;
+    }
     if (kp_sk->scale != kp_kv->scale || kp_sk->max_bias != kp_kv->max_bias ||
         kp_sk->logit_softcap != kp_kv->logit_softcap) {
         return false;

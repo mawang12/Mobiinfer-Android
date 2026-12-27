@@ -48,6 +48,14 @@ struct llama_dflash_a4_state {
     std::vector<int32_t> ids_shared; // [n_pool] vocab rows of the shared 2nd/3rd pool
 };
 
+// Per-draft sideband state for Inkling2 DSpark RNN Markov head (row 0 = f_rnn, rows 1.. = [u, inv_temp, ...]).
+struct llama_dspark_rnn_state {
+    bool    active = false;
+    int32_t n_embd = 0;
+    int32_t n_rows = 0;
+    std::vector<float> data;
+};
+
 // Mutable per-step state of DSpine2 draft execution, owned by the draft context.
 struct llama_dspine_step_state {
     bool         active        = false;
@@ -785,6 +793,7 @@ private:
 
     // draft-pool A4 arm/graph state, owned by this context
     llama_dflash_a4_state dflash_a4_state;
+    llama_dspark_rnn_state dspark_rnn_state;
     llama_dspine_step_state dspine_step_state;
 
     struct dflash_sel_info {

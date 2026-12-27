@@ -91,6 +91,57 @@ static void test_capabilities() {
         EXPECT_TRUE(decl.at(1) != nullptr && decl.at(1)->has_shared);
     }
 
+    for (const llm_arch arch : { LLM_ARCH_INKLING2, LLM_ARCH_INKLING2_LOOP }) {
+        const auto ink = moe_model_spec_for(arch);
+        EXPECT_TRUE(ink.external_experts && !ink.hybrid_gdn && ink.prefill_acceleration);
+        EXPECT_TRUE(ink.dynamic_window && ink.phase_reuse && ink.shared_pf_dec_pool && ink.chunk_paging);
+        EXPECT_TRUE(moe_chunk_paging_arch_rejection(arch) == nullptr);
+        EXPECT_TRUE(!ink.mtp);
+        EXPECT_TRUE(moe_model_supports_layout(ink, moe_expert_family_split));
+        EXPECT_TRUE(moe_model_supports_layout(ink, moe_expert_family_fused));
+        EXPECT_TRUE(!moe_model_supports_layout(ink, moe_expert_family_no_gate));
+
+        // Inkling-2-Mini real metadata: 24 physical layers, 128 experts, top-8, n_embd=2304, n_ff_exp=1152.
+        moe_model_meta ink_meta;
+        ink_meta.n_layer       = 24;
+        ink_meta.n_expert      = 128;
+        ink_meta.n_expert_used = 8;
+        ink_meta.n_embd        = 2304;
+        ink_meta.n_ff_exp      = 1152;
+        const auto decl = moe_model_declare(arch, ink_meta);
+        EXPECT_TRUE(decl.layers.size() == 24);
+        EXPECT_TRUE(decl.routed_layer_count() == 24);
+        EXPECT_TRUE(decl.trunk_routed_layer_count() == 24);
+        for (uint32_t il = 0; il < 24; ++il) {
+            const auto * layer = decl.at(il);
+            EXPECT_TRUE(layer != nullptr && layer->ffn == moe_layer_ffn::MOE_LAYER_FFN_ROUTED);
+            EXPECT_TRUE(layer != nullptr && layer->has_router && layer->has_gate && !layer->has_shared);
+            EXPECT_TRUE(layer != nullptr && moe_model_supports_layer_layout(*layer, moe_expert_family_fused));
+            EXPECT_TRUE(layer != nullptr && moe_model_supports_layer_layout(*layer, moe_expert_family_split));
+        }
+
+        // Verify fused(gate_up, down) compilation and exact byte sizes for ne0=1152 down projection:
+        // block_size=32 quants (IQ4_NL, Q4_0) divide 1152 cleanly (36 blocks * 18B * 2304 = 1,492,992B),
+        // while 256-block K-quants cannot align ne0=1152 and must return 0.
+        const auto fused_exec = compile_moe_layer_execution(decl.spec, *decl.at(0), moe_expert_family_fused, true);
+        EXPECT_TRUE(fused_exec.slots && !fused_exec.standard_split && !fused_exec.paging);
+        EXPECT_TRUE(fused_exec.paging_limit == moe_path_limit::MOE_PATH_LIMIT_SPLIT_LAYOUT_REQUIRED);
+
+        const auto [gu_cols, gu_rows] = moe_expert_shape(MOE_EXPERT_FAMILY_BIT_GATE_UP, ink_meta);
+        const auto [d_cols, d_rows]   = moe_expert_shape(MOE_EXPERT_FAMILY_BIT_DOWN,    ink_meta);
+        EXPECT_TRUE(gu_cols == 2304 && gu_rows == 2304);
+        EXPECT_TRUE(d_cols  == 1152 && d_rows  == 2304);
+        for (ggml_type qt : { GGML_TYPE_IQ4_NL, GGML_TYPE_Q4_0 }) {
+            EXPECT_TRUE(moe_expert_bytes_expected(qt, d_cols,  d_rows)  == 1492992);
+            EXPECT_TRUE(moe_expert_bytes_expected(qt, gu_cols, gu_rows) == 2985984);
+            EXPECT_TRUE(moe_expert_bytes_valid(qt, d_cols,  d_rows,  1492992));
+            EXPECT_TRUE(moe_expert_bytes_valid(qt, gu_cols, gu_rows, 2985984));
+        }
+        EXPECT_TRUE(moe_expert_bytes_expected(GGML_TYPE_Q4_K, d_cols, d_rows) == 0);
+        EXPECT_TRUE(moe_expert_bytes_expected(GGML_TYPE_Q2_K, d_cols, d_rows) == 0);
+        EXPECT_TRUE(moe_expert_bytes_expected(GGML_TYPE_Q3_K, d_cols, d_rows) == 0);
+    }
+
     for (const llm_arch arch : { LLM_ARCH_QWEN3, LLM_ARCH_QWEN35, LLM_ARCH_STEP35, LLM_ARCH_UNKNOWN }) {
         const auto spec = moe_model_spec_for(arch);
         EXPECT_TRUE(!spec.external_experts && !spec.dynamic_window && !spec.phase_reuse &&
@@ -204,6 +255,7 @@ static void test_execution_plan() {
 //   - Qwen3.5-35B-A3B (Q4_K_M, Q2_K, Q3_K_M)
 //   - Sage-A1.5 (Q4_K_M)
 //   - Qwen3-30B-A3B (Q4_K_M)
+//   - Inkling-2 & Inkling-2-Mini (IQ4_NL, Q4_0)
 static void test_supported_model_families() {
     using namespace llama_moe;
 
@@ -255,6 +307,14 @@ static void test_supported_model_families() {
         // Qwen3-30B-A3B (qwen3moe, 48 trunk layers, 0 MTP, 128 experts, n_ff_exp=768)
         { "Qwen3-30B-A3B-Q4_K_M", LLM_ARCH_QWEN3MOE, 48, 0, 128, 8, 2048, 768,
           GGML_TYPE_Q4_K, "hexagon-tiled-v1", false, false, false, false, 884736 },
+
+        // Inkling-2 & Inkling-2-Mini (24 physical layers, 128 experts, top-8, n_embd=2304, n_ff_exp=1152)
+        { "Inkling2-IQ4_NL", LLM_ARCH_INKLING2, 24, 0, 128, 8, 2304, 1152,
+          GGML_TYPE_IQ4_NL, "hexagon-tiled-v1", false, true, false, true, 1492992 },
+        { "Inkling2-Mini-IQ4_NL", LLM_ARCH_INKLING2_LOOP, 24, 0, 128, 8, 2304, 1152,
+          GGML_TYPE_IQ4_NL, "hexagon-tiled-v1", false, true, false, true, 1492992 },
+        { "Inkling2-Mini-Q4_0", LLM_ARCH_INKLING2_LOOP, 24, 0, 128, 8, 2304, 1152,
+          GGML_TYPE_Q4_0, "hexagon-tiled-v1", false, true, false, true, 1492992 },
     };
 
     for (const auto & tc : cases) {

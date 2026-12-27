@@ -783,6 +783,7 @@ static const uint8_t __attribute__((aligned(VLEN))) kvalues_mxfp4_lut[] = {
 // hvx kernels first: the HMX Q6_K dequantizer reuses unpack_q6_k_group from there
 #include "hvx-mm-kernels-tiled.h"
 #include "hvx-mm-kernels-float.h"
+#include "hvx-mm-kernels-smallk.h"
 #include "hmx-mm-kernels-tiled.h"
 
 static void hvx_mm_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
@@ -5228,6 +5229,14 @@ static inline size_t hmx_chunk_col_len(int i, size_t n, size_t nc0_cols, size_t 
     return (start < n) ? hex_smin(n - start, max_w) : 0u;
 }
 
+// Zero K-padded VTCM weight buffers before DMA when flat K % 32 != 0 (activation staging aliases raw weight buffers).
+static __attribute__((noinline)) void hmx_zero_weight_k_pad(void * buf, size_t bytes) {
+    HVX_Vector * restrict p = (HVX_Vector *) buf;
+    for (size_t o = 0; o < bytes / sizeof(HVX_Vector); ++o) {
+        p[o] = Q6_V_vzero();
+    }
+}
+
 static int hmx_mm_2d_f32_ex(struct htp_context *ctx,
                                   dma_queue *weight_dma,
                                   float *restrict dst,
@@ -5243,6 +5252,7 @@ static int hmx_mm_2d_f32_ex(struct htp_context *ctx,
                                   int weight_stride,
                                   int weight_type,
                                   int k_valid,
+                                  int weight_k_valid,
                                   int dst_stride,
                                   uint32_t src2_stride,
                                   int dst_cols,
@@ -5283,10 +5293,12 @@ static int hmx_mm_2d_f32_ex(struct htp_context *ctx,
 
     const uint32_t dma_dst_stride  = is_tiled ? aligned_tile_size : row_stride;
     const uint32_t dma_src_stride  = is_tiled ? tile_size : weight_stride;
-    const uint32_t dma_width_bytes = is_tiled ? tile_size : row_stride;
+    const bool     pad_weight_k    = !is_tiled && weight_k_valid > 0 && weight_k_valid < k;
+    const uint32_t dma_width_bytes = is_tiled ? tile_size : (pad_weight_k ? htp_tensor_get_row_size(weight_type, weight_k_valid) : row_stride);
 
     size_t m_chunk_n_rows = m_chunk;
     size_t n_chunk_n_cols = n_chunk;
+    const size_t weight_k_pad_bytes = pad_weight_k ? hex_align_up(n_chunk_n_cols * row_stride, sizeof(HVX_Vector)) : 0;
     size_t vtcm_used      = vtcm_size;
 
     struct htp_mm_hmx_vtcm_layout L;
@@ -5361,7 +5373,7 @@ static int hmx_mm_2d_f32_ex(struct htp_context *ctx,
         // SwiGLU activation transfer (act_up_dma_addr != 0) stages gate/up in vtcm_scratch0
         // (disjoint from vtcm_weight_raw[0] fetched by a0_fetch_job) when it fits, or reads directly,
         // so it overlaps A0 DMA unconditionally without requiring scratch_act_bytes >= min_act_f32_bytes.
-        const bool   overlap_act_weight = (ctx->hmx_queue != NULL) && (n > 0) && (k >= overlap_min_k) &&
+        const bool   overlap_act_weight = (weight_k_pad_bytes == 0) && (ctx->hmx_queue != NULL) && (n > 0) && (k >= overlap_min_k) &&
                                           ((act_up_dma_addr != 0) || (scratch_act_bytes >= min_act_f32_bytes));
 
         for (size_t mr = 0; mr < m; mr += m_chunk_n_rows) {
@@ -5408,6 +5420,11 @@ static int hmx_mm_2d_f32_ex(struct htp_context *ctx,
                     .act_elem_size = act_elem_size,
                 };
                 transfer_activation_chunk_threaded(&act_params);
+            }
+
+            if (weight_k_pad_bytes) {
+                hmx_zero_weight_k_pad(vtcm_weight_raw[0], weight_k_pad_bytes);
+                hmx_zero_weight_k_pad(vtcm_weight_raw[1], weight_k_pad_bytes);
             }
 
             if (!overlap_act_weight) {
@@ -5494,7 +5511,7 @@ static int hmx_mm_2d_f32_ex(struct htp_context *ctx,
         void *vtcm_weight_bufs[2] = { dequant_worker_fn ? vtcm_scratch0 : vtcm_weight_raw[0], vtcm_scratch0 };
 
         const size_t min_act_f32_bytes = hex_align_up((size_t) act_hvx * HTP_MM_DMA_ACT_MULTIPLIER * (size_t) k * sizeof(float), 128);
-        const bool   overlap_act_weight = (ctx->hmx_queue != NULL) && (n > 0) && (k >= overlap_min_k) && (L.scratch_bytes[0] >= min_act_f32_bytes);
+        const bool   overlap_act_weight = (weight_k_pad_bytes == 0) && (ctx->hmx_queue != NULL) && (n > 0) && (k >= overlap_min_k) && (L.scratch_bytes[0] >= min_act_f32_bytes);
 
         for (size_t mr = 0; mr < m; mr += m_chunk_n_rows) {
             const size_t n_rows = hex_smin(m - mr, m_chunk_n_rows);
@@ -5539,6 +5556,10 @@ static int hmx_mm_2d_f32_ex(struct htp_context *ctx,
                     .act_elem_size = act_elem_size,
                 };
                 transfer_activation_chunk_threaded(&act_params);
+            }
+
+            if (weight_k_pad_bytes) {
+                hmx_zero_weight_k_pad(vtcm_weight_raw[0], weight_k_pad_bytes);
             }
 
             // A0: Pre-fetch the first weight chunk (nc = 0)
@@ -5624,7 +5645,7 @@ static int hmx_mm_2d_f32(struct htp_context *ctx,
                          int vtcm_size) {
     return hmx_mm_2d_f32_ex(
         ctx, weight_dma, dst, src2_addr, src2_bytes, act_dma_addr, 0, 0, weight,
-        m, k, n, act_stride, act_elem_size, weight_stride, weight_type, k_valid,
+        m, k, n, act_stride, act_elem_size, weight_stride, weight_type, k_valid, k,
         dst_stride, src2_stride, dst_cols, m_chunk, n_chunk, pipeline, n_hvx,
         act_hvx, act_hvx_div, k_div, tile_size, aligned_tile_size, vtcm_size, false);
 }
@@ -9557,9 +9578,10 @@ static int hmx_mm_op_matmul(struct htp_ops_context * octx, const struct htp_mm_k
 
     htp_matmul_tensors_preamble;
 
-    int k = (kparams->tile_size > 0)
-        ? (int) hex_round_up(src0->ne[0], HTP_MM_HMX_TILE_N_COLS)
-        : (int) src0->ne[0];
+    const int weight_k_valid = (int) src0->ne[0];
+    int k = (kparams->tile_size > 0 || (kparams->flags & HTP_MM_FLAG_PAD_K))
+        ? (int) hex_round_up((uint32_t) weight_k_valid, HTP_MM_HMX_TILE_N_COLS)
+        : weight_k_valid;
     int n = (int) src0->ne[1];
     const int m_total    = (int) act->ne[1];
     const uint32_t act_elem_size = (act->type == HTP_TYPE_F16) ? sizeof(__fp16) : sizeof(float);
@@ -9664,7 +9686,8 @@ static int hmx_mm_op_matmul(struct htp_ops_context * octx, const struct htp_mm_k
         ret = hmx_mm_2d_f32_ex(
             octx->ctx, octx->ctx->dma[0], dst_ptr, src2_addr, src2_bytes,
             act_addr, act_up_addr, act_up_stride, src0->data,
-            m_rows, k, n, act_stride, act_elem_size, (int) src0->nb[1], (int) src0->type, (int) act->ne[0],
+            m_rows, k, n, act_stride, act_elem_size, (int) src0->nb[1], (int) src0->type,
+            (int) act->ne[0], weight_k_valid,
             dst_stride, src2_stride, (int)dst->ne[0],
             kparams->m_chunk, kparams->n_chunk, kparams->pipeline, n_hvx,
             kparams->n_act_hvx,
@@ -9683,6 +9706,10 @@ static int hmx_mm_op_matmul(struct htp_ops_context * octx, const struct htp_mm_k
 
 static int op_matmul_impl(struct htp_ops_context * octx) {
     const struct htp_mm_kernel_params * kparams = (const struct htp_mm_kernel_params *) octx->kernel_params;
+
+    if (kparams->kernel_type == HTP_MM_KERNEL_HVX_SMALLK) {
+        return hvx_mm_smallk_matmul(octx);
+    }
 
     const int status = htp_mm_init_context(octx, kparams);
     if (status != HTP_STATUS_OK) {

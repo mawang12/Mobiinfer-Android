@@ -361,6 +361,20 @@ inline moe_model_registration minicpm5_moe_registration(llm_arch arch) {
     return reg;
 }
 
+inline moe_model_registration inkling2_moe_registration(llm_arch arch) {
+    auto reg = qwen3_registration(arch);
+    auto & spec = reg.spec;
+    spec.dynamic_window = true;
+    spec.phase_reuse = true;
+    spec.shared_pf_dec_pool = true;
+    spec.chunk_paging = true;
+    spec.prefill_acceleration = true;
+    spec.expert_layouts |= MOE_MODEL_LAYOUT_BIT_FUSED;
+    reg.trunk.has_shared = false;
+    reg.trunk.allowed_layouts = spec.expert_layouts;
+    return reg;
+}
+
 inline const moe_model_registration * moe_model_registration_for(llm_arch arch) {
     switch (arch) {
 #define LLAMA_MOE_MODEL(id, cls, describe) \

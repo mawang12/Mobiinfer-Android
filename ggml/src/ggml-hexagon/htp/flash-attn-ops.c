@@ -37,6 +37,7 @@
 #include "flash-attn-ops.h"
 #include "hvx-fa-kernels.h"
 #include "hmx-fa-kernels.h"
+#include "hvx-fa-bias.h"
 
 // Must be multiple of 32
 #define FLASH_ATTN_BLOCK_SIZE (32 * 2)
@@ -145,6 +146,17 @@ struct htp_fa_context {
     struct hvx_fa_ddr_spad * ddr;
     dma_cache_dm *           m_cache; // [n_hvx]
 
+    // Indexed bias
+    enum htp_fa_bias_mode bias_mode;
+    uint32_t   n_bins;
+    size_t     size_bias_row;  // table row stride in VTCM
+    uint8_t *  spad_bias_tab;  // [n_hvx][FA_HVX_G_MAX] rows
+    uint8_t *  spad_bias_idx;  // [n_hvx][2][64 x I32]
+    uint8_t *  spad_bias_scr;  // [n_hvx][2] vectors
+    size_t     size_bias_tab;
+    size_t     size_bias_idx;
+    size_t     size_bias_scr;
+
     const struct htp_tensor * k;
     const struct htp_tensor * v;
 };
@@ -222,6 +234,17 @@ struct hmx_fa_context {
     size_t       d_tile_bytes;
     bool         mask_broadcast;       // true when mask->ne[2] == 1 (head-independent, single 2D DMA)
     dma_cache_fa * m_cache;
+
+    // Indexed bias
+    enum htp_fa_bias_mode bias_mode;
+    uint8_t *    vtcm_bias_tab;        // table slab [n_rows_q][bias_tok_bytes], G rows of bias_row_bytes per token
+    uint8_t *    vtcm_bias_idx[2];     // I32 index rows of a kv block [n_rows_q][bias_idx_row_bytes]
+    HVX_Vector * vtcm_bias_rows;       // per-HVX-thread gathered rows [n_hvx][2][bias_row_vecs]
+    size_t       bias_row_bytes;
+    size_t       bias_tok_bytes;
+    size_t       bias_idx_row_bytes;
+    size_t       bias_row_vecs;
+    uint32_t     bias_t0;              // first flattened token (stream * neq1) of the current stream
 };
 
 static inline uint32_t fa_vec_any_nz(HVX_Vector v) {
@@ -1700,7 +1723,12 @@ static __attribute__((noinline)) float fa_hvx_apply_sink(
     return S + hvx_vec_get_f32(hvx_vec_exp_f32(diff_vec));
 }
 
-static void flash_attn_ext_f16_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+static inline __attribute__((always_inline)) void flash_attn_ext_f16_thread_impl(
+        const htp_thread_t *        th,
+        unsigned int                nth,
+        unsigned int                ith,
+        void *                      data,
+        const enum htp_fa_bias_mode bias_mode) {
     struct htp_fa_context * factx = (struct htp_fa_context *) data;
     const struct htp_ops_context * octx = factx->octx;
     const struct htp_tensor * q     = octx->src[0];
@@ -1773,6 +1801,16 @@ static void flash_attn_ext_f16_thread(const htp_thread_t * th, unsigned int nth,
     dma_cache_dm * m_cache = &factx->m_cache[ith];
     dma_cache_dm_init(m_cache, spad_m, factx->size_m_block, HVX_FA_DMA_CACHE_SIZE);
 
+    // Indexed bias: table rows of this thread's heads, 2 index blocks, gather scratch
+    const struct htp_tensor * bias_table   = bias_mode ? octx->src[6] : NULL;
+    const struct htp_tensor * bias_indices = bias_mode ? octx->src[7] : NULL;
+    const uint32_t            bias_row_len = bias_mode ? factx->n_bins * htp_fa_bias_elem_size(bias_mode) : 0;
+    const uint32_t            bias_mu      = bias_mode ? bias_row_len - 1u : 0;
+    const bool                bias_f32     = (bias_mode == HTP_FA_BIAS_F32);
+    uint8_t *                 spad_bt      = bias_mode ? factx->spad_bias_tab + factx->size_bias_tab * ith : NULL;
+    uint8_t *                 spad_bi      = bias_mode ? factx->spad_bias_idx + factx->size_bias_idx * ith : NULL;
+    HVX_Vector *              spad_bs      = bias_mode ? (HVX_Vector *) (factx->spad_bias_scr + factx->size_bias_scr * ith) : NULL;
+
     uint16_t * thread_active_blocks = factx->ddr->thread_active_blocks[ith];
     const uint16_t * active_blocks = factx->shared_active_blocks ? factx->ddr->active_blocks : thread_active_blocks;
     uint32_t n_active_blocks       = factx->n_active_blocks;
@@ -1833,6 +1871,9 @@ static void flash_attn_ext_f16_thread(const htp_thread_t * th, unsigned int nth,
             }
         }
 
+        // All rows of a group share the token (G_local > 1 only when neq1 == 1 and next_iq3 == iq3)
+        const dma_addr_t ip_base = bias_mode ? bias_indices->data + (dma_addr_t) (iq3 * neq1 + iq1) * bias_indices->nb[1] : 0;
+
         uint32_t  heads[FA_HVX_G_MAX];
         __fp16    head_slopes[FA_HVX_G_MAX];
         float     S_val[FA_HVX_G_MAX];
@@ -1861,6 +1902,12 @@ static void flash_attn_ext_f16_thread(const htp_thread_t * th, unsigned int nth,
             // Fetch Q row g
             const dma_addr_t q_row_ptr = q->data + r_iq1*nbq1 + r_iq2*nbq2 + r_iq3*nbq3;
             dma_queue_push(dma_q, dma_make_data(q_dst, q_row_ptr), factx->size_q_row_padded, nbq1, size_q_row, 1);
+
+            if (bias_mode) {
+                const dma_addr_t t_src = bias_table->data + (dma_addr_t) (r_iq3 * neq1 + r_iq1) * bias_table->nb[2] + (dma_addr_t) r_iq2 * bias_table->nb[1];
+                uint8_t *        t_dst = spad_bt + g * factx->size_bias_row;
+                dma_queue_push(dma_q, dma_make_data(t_dst, t_src), bias_row_len, bias_row_len, bias_row_len, 1);
+            }
         }
 
         // Prefetch first two active blocks
@@ -1884,13 +1931,23 @@ static void flash_attn_ext_f16_thread(const htp_thread_t * th, unsigned int nth,
                 const dma_addr_t m_src = mp_base + (dma_addr_t) ic_start * sizeof(__fp16);
                 dma_cache_dm_push(dma_q, m_cache, ib, m_src, current_block_size * 2, current_block_size * 2, current_block_size * 2, 1);
             }
+
+            // Indexed bias: bins of this block (slot = step parity, freed once all heads finish QK)
+            if (bias_mode) {
+                const dma_addr_t i_src = ip_base + (dma_addr_t) ic_start * sizeof(int32_t);
+                const uint32_t   i_len = current_block_size * sizeof(int32_t);
+                dma_queue_push(dma_q, dma_make_data(spad_bi + step * FA_HVX_BIAS_IDX_BLOCK, i_src), i_len, i_len, i_len, 1);
+            }
         }
 
-        // Pop all Q rows
+        // Pop all Q rows (and indexed-bias table rows pushed behind each Q row)
         for (uint32_t g = 0; g < G_local; ++g) {
             uint8_t * q_ptr_vtcm = (void *) dma_queue_pop(dma_q).dst;
             if (factx->is_q_fp32) {
                 hvx_copy_f16_f32_aa(q_ptr_vtcm, q_ptr_vtcm, DK);
+            }
+            if (bias_mode) {
+                dma_queue_pop(dma_q);
             }
         }
 
@@ -1901,7 +1958,7 @@ static void flash_attn_ext_f16_thread(const htp_thread_t * th, unsigned int nth,
             const uint32_t ic_start = ib * FLASH_ATTN_BLOCK_SIZE;
             const uint32_t current_block_size = MIN(FLASH_ATTN_BLOCK_SIZE, nek1 - ic_start);
 
-            // Wait for K DMA and dequantize immediately so V/mask DMAs overlap
+            // Wait for K DMA and dequantize immediately so V/mask/bias-idx DMAs overlap
             uint8_t * k_base = (void *) dma_queue_pop(dma_q).dst; // K
             if (factx->k->type == HTP_TYPE_Q8_0) {
                 htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_FA_K_PREP, ir);
@@ -1909,7 +1966,7 @@ static void flash_attn_ext_f16_thread(const htp_thread_t * th, unsigned int nth,
                 htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_K_PREP, ir);
             }
 
-            // Wait for V DMA and dequantize while mask DMA finishes
+            // Wait for V DMA and dequantize while mask/bias-idx DMAs finish
             uint8_t * v_base = (void *) dma_queue_pop(dma_q).dst; // V
             if (factx->v->type == HTP_TYPE_Q8_0) {
                 htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_FA_V_PREP, ir);
@@ -1917,7 +1974,8 @@ static void flash_attn_ext_f16_thread(const htp_thread_t * th, unsigned int nth,
                 htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_V_PREP, ir);
             }
 
-            __fp16  * m_base = mask ? (__fp16 *) dma_queue_pop(dma_q).dst : NULL; // M
+            __fp16 *        m_base = mask ? (__fp16 *) dma_queue_pop(dma_q).dst : NULL; // M
+            const uint8_t * i_base = bias_mode ? (const uint8_t *) dma_queue_pop(dma_q).dst : NULL; // bins
 
             for (uint32_t g = 0; g < G_local; ++g) {
                 const uint32_t head_ir = ir + g;
@@ -1925,6 +1983,17 @@ static void flash_attn_ext_f16_thread(const htp_thread_t * th, unsigned int nth,
                 float * VKQ32 = vkq_ptrs[g];
 
                 htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_FA_QK, head_ir);
+
+                // Start async bias gather for this head before QK dot so QK dot hides gather latency
+                if (bias_mode) {
+                    const uint8_t *    b_row = spad_bt + g * factx->size_bias_row;
+                    const HVX_Vector * ix    = (const HVX_Vector *) i_base;
+                    if (bias_f32) {
+                        fa_bias_gather64_f32(spad_bs, b_row, bias_mu, ix);
+                    } else {
+                        fa_bias_gather64_f16(spad_bs, b_row, bias_mu, ix);
+                    }
+                }
 
                 HVX_Vector scores_f16 = Q6_V_vzero();
                 if (current_block_size > 0) {
@@ -1938,6 +2007,12 @@ static void flash_attn_ext_f16_thread(const htp_thread_t * th, unsigned int nth,
                     scores_f16 = hvx_vec_mul_f16_f16(scores_f16, hvx_vec_splat_f16(factx->logit_softcap));
                 }
 
+                HVX_Vector v_bias = Q6_V_vzero();
+                if (bias_mode) {
+                    hvx_gather_sync(bias_f32 ? (spad_bs + 1) : spad_bs);
+                    v_bias = fa_bias_load(spad_bs, 0, bias_f32);
+                }
+
                 const HVX_Vector v_neg_inf = Q6_Vh_vsplat_R(0xfbff);
                 HVX_VectorPred q_tail_keep = Q6_Q_vsetq2_R(current_block_size * sizeof(__fp16));
 
@@ -1946,10 +2021,18 @@ static void flash_attn_ext_f16_thread(const htp_thread_t * th, unsigned int nth,
                     const HVX_Vector vmin      = Q6_Vh_vsplat_R(0xFBFF);
                     HVX_Vector m_vals_f16 = *(const HVX_UVector *) m_base;
                     HVX_VectorPred is_inf = Q6_Q_vcmp_eq_VhVh(m_vals_f16, vinf);
+                    if (bias_mode) {
+                        // (mask + bias) * slope; apply is_inf after bias so unwritten masked gather lanes cannot unmask the lane
+                        m_vals_f16 = Q6_Vhf_vmax_VhfVhf(hvx_vec_add_f16_f16(m_vals_f16, v_bias), vmin);
+                    }
                     m_vals_f16 = Q6_V_vmux_QVV(is_inf, vmin, m_vals_f16);
 
                     HVX_Vector m_scaled = hvx_vec_mul_f16_f16(m_vals_f16, hvx_vec_splat_f16(head_slopes[g]));
                     scores_f16 = Q6_V_vmux_QVV(q_tail_keep, hvx_vec_add_f16_f16(scores_f16, m_scaled), v_neg_inf);
+                } else if (bias_mode) {
+                    HVX_Vector b_vals   = Q6_Vhf_vmax_VhfVhf(v_bias, v_neg_inf);
+                    HVX_Vector b_scaled = hvx_vec_mul_f16_f16(b_vals, hvx_vec_splat_f16(head_slopes[g]));
+                    scores_f16 = Q6_V_vmux_QVV(q_tail_keep, hvx_vec_add_f16_f16(scores_f16, b_scaled), v_neg_inf);
                 } else {
                     scores_f16 = Q6_V_vmux_QVV(q_tail_keep, scores_f16, v_neg_inf);
                 }
@@ -2001,7 +2084,7 @@ static void flash_attn_ext_f16_thread(const htp_thread_t * th, unsigned int nth,
                 }
                 htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_SFM, head_ir);
 
-                // prefetch V and mask for step + 2 after last head finished V accumulation
+                // prefetch V, mask, and bias indices for step + 2 after last head finished V accumulation
                 if (g + 1 == G_local && step + 2 < n_active_blocks) {
                     const uint32_t next_ib = active_blocks[step + 2];
                     const uint32_t next_ic_start = next_ib * FLASH_ATTN_BLOCK_SIZE;
@@ -2015,6 +2098,13 @@ static void flash_attn_ext_f16_thread(const htp_thread_t * th, unsigned int nth,
                     if (mask) {
                         const dma_addr_t m_src = mp_base + (dma_addr_t) next_ic_start * sizeof(__fp16);
                         dma_cache_dm_push(dma_q, m_cache, next_ib, m_src, next_block_size * 2, next_block_size * 2, next_block_size * 2, 1);
+                    }
+
+                    // Indexed bias: reuse the bins slot of the block that just finished QK
+                    if (bias_mode) {
+                        const dma_addr_t i_src = ip_base + (dma_addr_t) next_ic_start * sizeof(int32_t);
+                        const uint32_t   i_len = next_block_size * sizeof(int32_t);
+                        dma_queue_push(dma_q, dma_make_data((void *) i_base, i_src), i_len, i_len, i_len, 1);
                     }
                 }
             } // end for g
@@ -2092,6 +2182,19 @@ static void flash_attn_ext_f16_thread(const htp_thread_t * th, unsigned int nth,
 
         ir += G_local;
     }
+    (void) nth;
+}
+
+static void flash_attn_ext_f16_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    flash_attn_ext_f16_thread_impl(th, nth, ith, data, HTP_FA_BIAS_NONE);
+}
+
+static void flash_attn_ext_f16_thread_bias_f16(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    flash_attn_ext_f16_thread_impl(th, nth, ith, data, HTP_FA_BIAS_F16);
+}
+
+static void flash_attn_ext_f16_thread_bias_f32(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    flash_attn_ext_f16_thread_impl(th, nth, ith, data, HTP_FA_BIAS_F32);
 }
 
 // ============================================================================
@@ -2577,6 +2680,7 @@ typedef struct {
     const uint32_t *          pre_active_bits;       // optional pre-classified per-query active bitmasks
     const uint32_t *          pre_zero_bits;         // optional pre-classified per-query all-zero bitmasks
     const uint32_t *          pre_binary_bits;       // optional pre-classified per-query pure-{+0.0h,-inf} bitmasks
+    const uint8_t *           bias_idx;              // indexed bias: I32 index rows of the current kv block (VTCM)
 } fa_softmax_args_t;
 
 // On HVX < v79, hvx_vec_add_f16_f16(s, +0.0h) canonicalizes -0.0h -> +0.0h via qf32,
@@ -4049,6 +4153,271 @@ static void fa_softmax_thread(const htp_thread_t * th, unsigned int n, unsigned 
     fa_softmax_impl(th, n, i, data, has_mask, mask_broadcast, is_g1, has_alibi, has_softcap);
 }
 
+// Indexed relative-position bias for an HMX softmax row pair.
+// Each 64-wide kv chunk is gathered one chunk ahead to hide gather latency behind S decode / mask math.
+typedef struct {
+    const uint8_t * row[2];  // (token, head) table rows in VTCM
+    const uint8_t * idx[2];  // I32 bins of the token rows for the current kv block
+    HVX_Vector *    dst[2];  // gathered rows, 1 vector per chunk (2 with an F32 table)
+    uint32_t        mu;      // gather region size - 1
+} fa_bias_pair_t;
+
+static inline void fa_bias_row_ptrs(const struct hmx_fa_context * factx, const fa_softmax_args_t * args, uint32_t r,
+                                    const uint8_t ** row, const uint8_t ** idx) {
+    const uint32_t G  = args->G;
+    const uint32_t tq = (G == 1) ? r : fastdiv(r, &factx->div_G);
+    const uint32_t g  = r - tq * G;
+
+    *row = factx->vtcm_bias_tab + (size_t) tq * factx->bias_tok_bytes + (size_t) g * factx->bias_row_bytes;
+    *idx = args->bias_idx + (size_t) tq * factx->bias_idx_row_bytes;
+}
+
+// Rows r and r + 1; a row past n_rows_g reuses row r (its scores are masked to -inf, bias is never kept).
+static inline void fa_bias_pair_init(fa_bias_pair_t * bp, const struct hmx_fa_context * factx, const fa_softmax_args_t * args,
+                                     uint32_t r, HVX_Vector * dst0, HVX_Vector * dst1) {
+    const uint32_t r1 = (r + 1 < args->n_rows_g) ? r + 1 : r;
+    fa_bias_row_ptrs(factx, args, r,  &bp->row[0], &bp->idx[0]);
+    fa_bias_row_ptrs(factx, args, r1, &bp->row[1], &bp->idx[1]);
+    bp->dst[0] = dst0;
+    bp->dst[1] = dst1;
+    bp->mu     = (uint32_t) factx->bias_row_bytes - 1u;
+}
+
+static inline void fa_bias_pair_issue(const fa_bias_pair_t * bp, size_t ci, const bool bias_f32) {
+    for (int k = 0; k < 2; ++k) {
+        const HVX_Vector * ix = (const HVX_Vector *) (bp->idx[k] + ci * 64 * sizeof(int32_t));
+        if (bias_f32) {
+            fa_bias_gather64_f32(bp->dst[k] + 2 * ci, bp->row[k], bp->mu, ix);
+        } else {
+            fa_bias_gather64_f16(bp->dst[k] + ci, bp->row[k], bp->mu, ix);
+        }
+    }
+}
+
+static inline void fa_bias_pair_step(const fa_bias_pair_t * bp, size_t ci, size_t n_chunks, const bool bias_f32) {
+    hvx_gather_sync(bp->dst[1] + (bias_f32 ? 2 * ci + 1 : ci));
+    if (ci + 1 < n_chunks) {
+        fa_bias_pair_issue(bp, ci + 1, bias_f32);
+    }
+}
+
+// HMX softmax path with indexed relative-position bias (supports both masked and all-zero-mask blocks,
+// F16/F32 bias tables, odd/even GQA row counts, optional ALiBi slopes, and optional logit softcap).
+static inline __attribute__((always_inline)) void fa_softmax_bias_impl(
+        const htp_thread_t *        th,
+        unsigned int                n,
+        unsigned int                i,
+        void *                      data,
+        const enum htp_fa_bias_mode bias_mode) {
+    fa_softmax_args_t *     args  = (fa_softmax_args_t *) data;
+    struct hmx_fa_context * factx = args->factx;
+
+    const size_t   n_rows_g       = args->n_rows_g;
+    const size_t   kv_rows        = args->kv_rows;
+    const size_t   Bc             = args->Bc;
+    const size_t   G              = args->G;
+    const size_t   n_row_vec_cnt  = hmx_ceil_div(n_rows_g, 64);
+    const uint32_t n_c            = (uint32_t) ((kv_rows + 63u) >> 6);
+    const bool     has_mask       = (args->mask != NULL);
+    const bool     mask_broadcast = factx->mask_broadcast;
+    const bool     is_g1          = (G == 1);
+    const bool     has_alibi      = args->has_alibi;
+    const bool     has_softcap    = factx->has_softcap;
+    const bool     bias_f32       = (bias_mode == HTP_FA_BIAS_F32);
+
+    size_t vec_start = 0;
+    size_t vec_end   = n_row_vec_cnt;
+    if (n > 1) {
+        const size_t vecs_per_t = fastdiv(n_row_vec_cnt + n - 1, &args->thread_div);
+        vec_start = i * vecs_per_t;
+        vec_end   = hex_smin(vec_start + vecs_per_t, n_row_vec_cnt);
+    }
+    if (vec_start >= n_row_vec_cnt) {
+        return;
+    }
+
+    struct htp_thread_trace * tr = th->trace;
+    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_FA_SFM, (uint16_t) (args->q_start * G + vec_start * 64));
+
+    const size_t row_buf_stride = factx->row_buf_stride;
+    HVX_Vector * my_row_buf0    = factx->vtcm_row_bufs + (size_t) i * 2 * row_buf_stride;
+    HVX_Vector * my_row_buf1    = my_row_buf0 + row_buf_stride;
+    HVX_Vector * my_bias0       = factx->vtcm_bias_rows + (size_t) i * 2 * factx->bias_row_vecs;
+    HVX_Vector * my_bias1       = my_bias0 + factx->bias_row_vecs;
+
+    uint16_t m_prev_arr[64] __attribute__((aligned(128)));
+    uint16_t rowmax_arr[64] __attribute__((aligned(128)));
+    uint16_t rowsum_arr[64] __attribute__((aligned(128)));
+    uint16_t slopes_arr[64] __attribute__((aligned(128)));
+
+    const HVX_Vector v_neg_inf   = Q6_Vh_vsplat_R(0xfbff);
+    const HVX_Vector v_threshold = Q6_Vh_vsplat_R(0xcc00);  // fp16 -16.0
+    const HVX_Vector v_log2e     = hvx_vec_splat_f16(EXP_LOG2E_F);
+    const HVX_Vector v_zero      = Q6_V_vzero();
+
+    for (size_t r_vec_idx = vec_start; r_vec_idx < vec_end; ++r_vec_idx) {
+        *(HVX_Vector *) rowmax_arr = v_neg_inf;
+        *(HVX_Vector *) rowsum_arr = v_zero;
+        *(HVX_Vector *) m_prev_arr = hvx_vec_f32_to_f16(factx->vtcm_m_vec[r_vec_idx * 2 + 0],
+                                                        factx->vtcm_m_vec[r_vec_idx * 2 + 1]);
+        if (has_alibi) {
+            *(HVX_Vector *) slopes_arr = hvx_vmem(args->slopes + r_vec_idx * 64);
+        }
+
+        for (uint32_t r_vec_off = 0; r_vec_off < 64; r_vec_off += 2) {
+            uint32_t r = (uint32_t) (r_vec_idx * 64 + r_vec_off);
+            if (r >= hex_align_up(n_rows_g, 2)) {
+                break;
+            }
+
+            uint32_t       r0        = r / HMX_FP16_TILE_N_ROWS;
+            uint32_t       r1        = r % HMX_FP16_TILE_N_ROWS;
+            const __fp16 * s_ld_base = factx->vtcm_s_tiles[args->buf_idx] + r0 * HMX_FP16_TILE_N_ROWS * Bc;
+            __fp16 *       p_st_base = factx->vtcm_p_tiles[args->buf_idx] + r0 * HMX_FP16_TILE_N_ROWS * Bc;
+
+            // Start chunk 0 bias gather now so S decode hides its latency
+            fa_bias_pair_t bp;
+            fa_bias_pair_init(&bp, factx, args, r, my_bias0, my_bias1);
+            if (n_c > 0) {
+                fa_bias_pair_issue(&bp, 0, bias_f32);
+            }
+
+            // Decode 2 rows from S tiles into per-thread row buffers
+            if (has_softcap) {
+                fa_sfm_load_softcap_rows(my_row_buf0, my_row_buf1, s_ld_base, r1 / 2, kv_rows, factx->logit_softcap);
+            } else {
+                size_t c = 0;
+                for (; c + 64 < kv_rows; c += 128) {
+                    size_t             ci0       = c / 64;
+                    size_t             ci1       = ci0 + 1;
+                    const __fp16 *     in_dtile0 = s_ld_base + ci0 * HMX_FP16_TILE_N_ELMS * 2;
+                    const __fp16 *     in_dtile1 = s_ld_base + ci1 * HMX_FP16_TILE_N_ELMS * 2;
+                    const HVX_Vector * pv_s_in0_0 = ((const HVX_Vector *) in_dtile0) + r1 / 2;
+                    const HVX_Vector * pv_s_in1_0 = pv_s_in0_0 + 16;
+                    const HVX_Vector * pv_s_in0_1 = ((const HVX_Vector *) in_dtile1) + r1 / 2;
+                    const HVX_Vector * pv_s_in1_1 = pv_s_in0_1 + 16;
+
+                    HVX_VectorPair vp_s_drow0 = Q6_W_vdeal_VVR(*pv_s_in1_0, *pv_s_in0_0, -2);
+                    my_row_buf0[ci0]          = Q6_V_lo_W(vp_s_drow0);
+                    my_row_buf1[ci0]          = Q6_V_hi_W(vp_s_drow0);
+
+                    HVX_VectorPair vp_s_drow1 = Q6_W_vdeal_VVR(*pv_s_in1_1, *pv_s_in0_1, -2);
+                    my_row_buf0[ci1]          = Q6_V_lo_W(vp_s_drow1);
+                    my_row_buf1[ci1]          = Q6_V_hi_W(vp_s_drow1);
+                }
+                for (; c < kv_rows; c += 64) {
+                    size_t             ci       = c / 64;
+                    const __fp16 *     in_dtile = s_ld_base + ci * HMX_FP16_TILE_N_ELMS * 2;
+                    const HVX_Vector * pv_s_in0 = ((const HVX_Vector *) in_dtile) + r1 / 2;
+                    const HVX_Vector * pv_s_in1 = pv_s_in0 + 16;
+
+                    HVX_VectorPair vp_s_drow = Q6_W_vdeal_VVR(*pv_s_in1, *pv_s_in0, -2);
+                    my_row_buf0[ci]          = Q6_V_lo_W(vp_s_drow);
+                    my_row_buf1[ci]          = Q6_V_hi_W(vp_s_drow);
+                }
+            }
+
+            const bool   has_r1    = (r + 1 < n_rows_g);
+            const size_t idx0      = (has_mask && mask_broadcast && !is_g1) ? fastdiv(r + 0, &factx->div_G) : (r + 0);
+            const size_t idx1      = (has_mask && has_r1)
+                ? ((mask_broadcast && !is_g1) ? fastdiv(r + 1, &factx->div_G) : (r + 1))
+                : idx0;
+            const bool   same_mask = has_mask && has_r1 && (idx0 == idx1);
+
+            HVX_Vector v_slope0 = has_alibi ? Q6_Vh_vsplat_R((int32_t) slopes_arr[r_vec_off]) : v_zero;
+            HVX_Vector v_slope1 = (has_alibi && has_r1) ? Q6_Vh_vsplat_R((int32_t) slopes_arr[r_vec_off + 1]) : v_zero;
+
+            HVX_Vector v_s_rowmax0 = v_neg_inf;
+            HVX_Vector v_s_rowmax1 = v_neg_inf;
+
+            for (size_t c = 0; c < kv_rows; c += 64) {
+                const size_t   ci          = c / 64;
+                const size_t   ne          = hex_smin(kv_rows - c, 64);
+                HVX_VectorPred q_tail_keep = Q6_Q_vsetq2_R(ne * sizeof(__fp16));
+
+                fa_bias_pair_step(&bp, ci, n_c, bias_f32);
+
+                HVX_Vector v_bias0 = fa_bias_load(bp.dst[0], ci, bias_f32);
+                HVX_Vector v_bias1 = fa_bias_load(bp.dst[1], ci, bias_f32);
+
+                HVX_VectorPred q_keep0;
+                HVX_VectorPred q_keep1;
+                HVX_Vector     v_mb0;
+                HVX_Vector     v_mb1;
+
+                if (has_mask) {
+                    HVX_Vector v_mask0 = *(const HVX_Vector *) (args->mask_vtcm + idx0 * args->mask_vtcm_row_stride + c);
+                    HVX_Vector v_mask1 = v_neg_inf;
+                    if (same_mask) {
+                        v_mask1 = v_mask0;
+                    } else if (has_r1) {
+                        v_mask1 = *(const HVX_Vector *) (args->mask_vtcm + idx1 * args->mask_vtcm_row_stride + c);
+                    }
+                    // Apply indexed bias after the mask keep predicate so a very negative bias never masks a valid lane
+                    // and an unwritten gather lane on a masked position cannot unmask it.
+                    q_keep0 = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(v_mask0, v_threshold), q_tail_keep);
+                    q_keep1 = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(v_mask1, v_threshold), q_tail_keep);
+                    v_mb0   = hvx_vec_add_f16_f16(v_mask0, v_bias0);
+                    v_mb1   = hvx_vec_add_f16_f16(v_mask1, v_bias1);
+                } else {
+                    // All-zero mask block (or mask == NULL): mask contribution is 0.0, apply bias directly
+                    q_keep0 = q_tail_keep;
+                    q_keep1 = has_r1 ? q_tail_keep : Q6_Q_vsetq_R(0);
+                    v_mb0   = v_bias0;
+                    v_mb1   = v_bias1;
+                }
+
+                HVX_Vector v_m0_sc = hvx_vec_mul_f16_f16(v_mb0, v_log2e);
+                HVX_Vector v_m1_sc = hvx_vec_mul_f16_f16(v_mb1, v_log2e);
+                if (has_alibi) {
+                    v_m0_sc = hvx_vec_mul_f16_f16(v_m0_sc, v_slope0);
+                    v_m1_sc = hvx_vec_mul_f16_f16(v_m1_sc, v_slope1);
+                }
+
+                my_row_buf0[ci] = Q6_V_vmux_QVV(q_keep0, hvx_vec_add_f16_f16(my_row_buf0[ci], v_m0_sc), v_neg_inf);
+                my_row_buf1[ci] = Q6_V_vmux_QVV(q_keep1, hvx_vec_add_f16_f16(my_row_buf1[ci], v_m1_sc), v_neg_inf);
+
+                v_s_rowmax0 = Q6_Vhf_vmax_VhfVhf(v_s_rowmax0, my_row_buf0[ci]);
+                v_s_rowmax1 = Q6_Vhf_vmax_VhfVhf(v_s_rowmax1, my_row_buf1[ci]);
+            }
+
+            v_s_rowmax0 = hvx_vec_reduce_max_f16(v_s_rowmax0);
+            v_s_rowmax1 = hvx_vec_reduce_max_f16(v_s_rowmax1);
+
+            HVX_Vector v_m_prev0 = Q6_Vh_vsplat_R((int32_t) m_prev_arr[r_vec_off]);
+            HVX_Vector v_m_prev1 = has_r1 ? Q6_Vh_vsplat_R((int32_t) m_prev_arr[r_vec_off + 1]) : v_zero;
+
+            HVX_Vector v_dup_m0 = Q6_Vhf_vmax_VhfVhf(v_m_prev0, v_s_rowmax0);
+            HVX_Vector v_dup_m1 = Q6_Vhf_vmax_VhfVhf(v_m_prev1, v_s_rowmax1);
+
+            rowmax_arr[r_vec_off + 0] = (uint16_t) Q6_R_vextract_VR(v_dup_m0, 0);
+            rowmax_arr[r_vec_off + 1] = (uint16_t) Q6_R_vextract_VR(v_dup_m1, 0);
+
+            HVX_VectorPair sums = fa_sfm_exp_rowsum_dense(my_row_buf0, my_row_buf1, p_st_base, r1 / 2, n_c,
+                                                          v_dup_m0, v_dup_m1);
+            ((uint32_t *) rowsum_arr)[r_vec_off >> 1] =
+                (uint32_t) Q6_R_vextract_VR(hvx_vec_f32_to_f16_shuff(Q6_V_lo_W(sums), Q6_V_hi_W(sums)), 0);
+        }
+
+        fa_sfm_update_ml_and_d(factx, args, r_vec_idx,
+                               *(const HVX_Vector *) rowmax_arr,
+                               *(const HVX_Vector *) rowsum_arr);
+    }
+
+    if (vec_start < vec_end && args->n_row_tiles > 0) {
+        hvx_gather_sync(factx->vtcm_d_tiles[args->buf_idx]);
+    }
+    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_SFM, (uint16_t) (args->q_start * G + vec_start * 64));
+}
+
+static void fa_softmax_thread_bias_f16(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
+    fa_softmax_bias_impl(th, n, i, data, HTP_FA_BIAS_F16);
+}
+
+static void fa_softmax_thread_bias_f32(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
+    fa_softmax_bias_impl(th, n, i, data, HTP_FA_BIAS_F32);
+}
+
 static inline HVX_Vector hvx_fa_load_sinks(const float * sinks_data, size_t idx, size_t count) {
     const HVX_Vector * v_src    = (const HVX_Vector *) sinks_data + (idx >> 5);
     const size_t       lane_off = idx & 31;
@@ -4207,6 +4576,9 @@ static __attribute__((noinline)) void fa_build_d_diag_inv_l(struct hmx_fa_contex
                 const HVX_VectorPred q_valid = Q6_Q_vsetq_R((n_rows_g - r0) * sizeof(float));
                 v_d = Q6_V_vmux_QVV(q_valid, v_d, Q6_V_vzero());
             }
+            // Rows with no visible keys keep m at HTP_FA_M_INITIAL_VAL, so exp(v_d) saturates to FLT_MAX and 1/l becomes NaN.
+            // Cap at 64: the sink already dominates l (1/l underflows F16), and normal rows are unchanged.
+            v_d = Q6_Vsf_vmin_VsfVsf(v_d, hvx_vec_splat_f32(64.0f));
             factx->vtcm_l_vec[i] = HVX_OP_ADD_F32(factx->vtcm_l_vec[i], hvx_vec_exp_f32(v_d));
         }
     }
@@ -4246,13 +4618,15 @@ static void fa_phase_softmax_and_build_d(struct hmx_fa_context * factx,
     // Parallelize at 2-row pair granularity across all HVX threads whenever 64-row vector
     // assignment would leave HVX threads idle or unevenly loaded (e.g. sub-split sparse Q
     // blocks, tail Q blocks, or ViT full blocks like Br=672/528/1024 on 6 HVX threads).
-    const bool use_pair_nomask = (sargs->mask == NULL && !factx->has_softcap && !sargs->has_alibi &&
+    const bool use_pair_nomask = (factx->bias_mode == HTP_FA_BIAS_NONE &&
+                                  sargs->mask == NULL && !factx->has_softcap && !sargs->has_alibi &&
                                   n_c <= 32u && n_row_vec_cnt >= 1u && n_row_vec_cnt <= FA_SFM_PAIR_MAX_VECS &&
                                   factx->n_hvx > 1u &&
                                   ((n_row_vec_cnt % factx->n_hvx) != 0u || (sargs->n_rows_g & 63u) != 0u) &&
                                   sargs->n_rows_g >= 8u &&
                                   factx->ddr_sfm_rowmax != NULL);
-    const bool use_pair_masked = (sargs->mask != NULL && factx->mask_broadcast && !factx->has_softcap && !sargs->has_alibi &&
+    const bool use_pair_masked = (factx->bias_mode == HTP_FA_BIAS_NONE &&
+                                  sargs->mask != NULL && factx->mask_broadcast && !factx->has_softcap && !sargs->has_alibi &&
                                   n_c <= 32u && n_row_vec_cnt >= 1u && n_row_vec_cnt <= 3u &&
                                   factx->n_hvx > n_row_vec_cnt && sargs->n_rows_g >= 8u &&
                                   factx->ddr_sfm_rowmax != NULL);
@@ -4307,7 +4681,11 @@ static void fa_phase_softmax_and_build_d(struct hmx_fa_context * factx,
     }
 
     work_queue_func_t softmax_fn = fa_softmax_thread;
-    if (sargs->mask == NULL && !factx->has_softcap && !sargs->has_alibi) {
+    if (factx->bias_mode != HTP_FA_BIAS_NONE) {
+        softmax_fn = (factx->bias_mode == HTP_FA_BIAS_F32)
+            ? fa_softmax_thread_bias_f32
+            : fa_softmax_thread_bias_f16;
+    } else if (sargs->mask == NULL && !factx->has_softcap && !sargs->has_alibi) {
         softmax_fn = fa_softmax_thread_nomask;
     } else if (sargs->mask != NULL && factx->mask_broadcast && !factx->has_softcap && !sargs->has_alibi) {
         if (sargs->G == 1) {
@@ -4525,6 +4903,27 @@ static void fa_pop_mask_dma_gqa(dma_queue * dma_q, uint32_t G) {
     }
 }
 
+// Indexed bias: the G table rows (all heads of kv_head) of n_rows_q consecutive tokens, one 2D DMA.
+// The table is contiguous [n_bins, n_head, T], so the heads of a kv head are adjacent in a token row.
+static inline void fa_push_bias_tab_dma(dma_queue * dma_q, struct hmx_fa_context * factx,
+                                        uint32_t q_start, uint32_t kv_head, uint32_t n_rows_q) {
+    const struct htp_tensor * table = factx->octx->src[6];
+    const uint32_t            t0    = factx->bias_t0 + q_start;
+    const dma_addr_t src = table->data + (dma_addr_t) t0 * table->nb[2] + (dma_addr_t) kv_head * factx->G * table->nb[1];
+    dma_queue_push(dma_q, dma_make_data(factx->vtcm_bias_tab, src), factx->bias_tok_bytes, table->nb[2],
+                   factx->G * factx->bias_row_bytes, n_rows_q);
+}
+
+// Indexed bias: I32 bins of the kv block [kv_start, kv_start + kv_rows) for n_rows_q consecutive tokens.
+static inline void fa_push_bias_idx_dma(dma_queue * dma_q, struct hmx_fa_context * factx, uint32_t q_start,
+                                        uint32_t kv_start, uint32_t kv_rows, uint32_t n_rows_q, size_t buf) {
+    const struct htp_tensor * indices = factx->octx->src[7];
+    const uint32_t            t0      = factx->bias_t0 + q_start;
+    const dma_addr_t src = indices->data + (dma_addr_t) t0 * indices->nb[1] + (dma_addr_t) kv_start * sizeof(int32_t);
+    dma_queue_push(dma_q, dma_make_data(factx->vtcm_bias_idx[buf], src), factx->bias_idx_row_bytes, indices->nb[1],
+                   kv_rows * sizeof(int32_t), n_rows_q);
+}
+
 static inline void fa_prefetch_block(dma_queue * dma_q, const struct htp_tensor * k, const struct htp_tensor * v, const struct htp_tensor * mask,
                                      uint32_t b, size_t Bc, size_t size_k_row_padded, size_t size_k_row, size_t size_v_row_padded, size_t size_v_row,
                                      uint32_t ik2, uint32_t ik3, uint32_t iv2, uint32_t iv3, uint32_t q_start, uint32_t im3, uint32_t kv_head, uint32_t G,
@@ -4543,6 +4942,9 @@ static inline void fa_prefetch_block(dma_queue * dma_q, const struct htp_tensor 
         } else {
             fa_push_mask_dma_gqa(dma_q, mask, q_start, im3, prefetch_start, kv_head, G, m_line_bytes, prefetch_rows, n_rows_q, factx);
         }
+    }
+    if (factx->bias_mode) {
+        fa_push_bias_idx_dma(dma_q, factx, q_start, prefetch_start, prefetch_rows, (uint32_t) n_rows_q, prefetch_buf);
     }
 }
 
@@ -5063,6 +5465,10 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     factx.emit_qsa_stats = (kparams->flags & HTP_FA_FLAG_QSA_STATS) != 0;
     factx.pipeline       = (kparams->u.hmx.pipeline != 0);
     factx.mask_broadcast = (kparams->u.hmx.mask_broadcast != 0);
+    factx.bias_mode      = htp_fa_bias_mode_from_flags(kparams->flags);
+    if (factx.bias_mode != HTP_FA_BIAS_NONE && (!octx->src[6] || !octx->src[7] || kparams->n_bins == 0)) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
     if (mask) {
         factx.src3_div2  = kparams->src3_div2;
         factx.src3_div3  = kparams->src3_div3;
@@ -5154,8 +5560,11 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     // Build the VTCM layout once (shared with the host estimator) and place every
     // scratch buffer at its computed offset. Padded head dims size the HMX tiles.
     const bool has_mask = (mask != NULL);
+    const bool use_bias = (factx.bias_mode != HTP_FA_BIAS_NONE);
     struct hmx_fa_vtcm_layout L;
-    hmx_fa_vtcm_layout_build(&L, G, DK_pad, DV_pad, Br, Bc, n_hvx, pipeline, factx.is_q_fp32, has_mask, factx.sinks != NULL, factx.n_heads);
+    hmx_fa_vtcm_layout_build_ex(&L, G, DK_pad, DV_pad, Br, Bc, n_hvx, pipeline, factx.is_q_fp32,
+                                has_mask, factx.sinks != NULL, factx.n_heads,
+                                use_bias, kparams->n_bins, htp_fa_bias_elem_size(factx.bias_mode));
 
     if (L.total_bytes > ctx->vtcm_size) {
         return HTP_STATUS_VTCM_TOO_SMALL;
@@ -5199,6 +5608,14 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     factx.d_tile_bytes        = L.d_tile_bytes;
     factx.vtcm_slopes         = VTCM_LAYOUT_PTR(__fp16, base, L.off_slopes);
     factx.vtcm_sinks          = VTCM_LAYOUT_PTR_OPTIONAL(float, base, L.off_sinks, factx.sinks != NULL);
+    factx.vtcm_bias_tab       = VTCM_LAYOUT_PTR_OPTIONAL(uint8_t,    base, L.off_bias_tab,    use_bias);
+    factx.vtcm_bias_idx[0]    = VTCM_LAYOUT_PTR_OPTIONAL(uint8_t,    base, L.off_bias_idx[0], use_bias);
+    factx.vtcm_bias_idx[1]    = VTCM_LAYOUT_PTR_OPTIONAL(uint8_t,    base, L.off_bias_idx[1], use_bias && pipeline);
+    factx.vtcm_bias_rows      = VTCM_LAYOUT_PTR_OPTIONAL(HVX_Vector, base, L.off_bias_rows,   use_bias);
+    factx.bias_row_bytes      = L.bias_row_bytes;
+    factx.bias_tok_bytes      = L.bias_tok_bytes;
+    factx.bias_idx_row_bytes  = L.bias_idx_row_bytes;
+    factx.bias_row_vecs       = L.bias_row_vecs;
 
     const size_t m_line_bytes = L.m_line_bytes;  // used by the mask DMAs in the KV loop
 
@@ -5282,6 +5699,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
         : 0u;
     const bool can_sparse_compact =
         mask != NULL && factx.mask_broadcast && factx.pipeline &&
+        factx.bias_mode == HTP_FA_BIAS_NONE &&
         factx.max_bias == 0.0f && !factx.has_softcap &&
         nek1 >= 2560u && factx.n_kv_blocks >= 3u &&
         sparse_max_runs_per_chk >= 8u &&
@@ -5292,6 +5710,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     // ======== Main loop ========
     for (uint32_t ib3 = 0; ib3 < neq3; ++ib3) {
         const uint32_t im3 = mask ? fastmodulo(ib3, mask->ne[3], &factx.src3_div3) : 0;
+        factx.bias_t0 = ib3 * neq1;
         for (uint32_t q_macro = q_start_min; q_macro < q_start_max; q_macro += Br) {
             const uint32_t macro_n_rows_q = hex_smin(Br, neq1 - q_macro);
             // Sub-split wide prefill macro-blocks into <= 128/G tokens (16 tokens for G=8) so QSA
@@ -5414,6 +5833,12 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                                 fa_push_mask_dma_gqa(dma_q, mask, q_start, im3, b0_start, kv_head, G, m_line_bytes, b0_rows, n_rows_q, &factx);
                             }
                         }
+                        if (factx.bias_mode) {
+                            if (factx.pipeline) {
+                                fa_push_bias_idx_dma(dma_q, &factx, q_start, b0_start, b0_rows, n_rows_q, 0);
+                            }
+                            fa_push_bias_tab_dma(dma_q, &factx, q_start, kv_head, n_rows_q);
+                        }
                     }
                 }
 
@@ -5438,7 +5863,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
 
                 hmx_queue_t hmx_q = ctx->hmx_queue;
 
-                if (factx.pipeline) {
+                if (factx.pipeline && n_active_blocks > 0) {
                     // Double-buffered job structs because HMX queue runs asynchronously
                     hmx_fa_qk_job_t qk_job[2];
                     hmx_fa_o_update_job_t ou_job[2];
@@ -5484,6 +5909,13 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                             } else {
                                 fa_pop_mask_dma_gqa(dma_q, G);
                                 current_mask_vtcm = factx.vtcm_mask_buf;
+                            }
+                        }
+                        const uint8_t * current_bias_idx = NULL;
+                        if (factx.bias_mode) {
+                            current_bias_idx = (const uint8_t *) dma_queue_pop(dma_q).dst;
+                            if (step == 0) {
+                                dma_queue_pop(dma_q);  // table slab, pushed behind the first block's mask/index
                             }
                         }
 
@@ -5552,10 +5984,11 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                         sargs.kv_start             = kv_start;
                         sargs.q_start              = q_start;
                         sargs.ib3                  = ib3;
-                        sargs.has_alibi            = (factx.max_bias != 0.0f) && !blk_all_zero;
+                        sargs.has_alibi            = (factx.max_bias != 0.0f) && (!blk_all_zero || factx.bias_mode != HTP_FA_BIAS_NONE);
                         sargs.mask                 = blk_all_zero ? NULL : mask;
                         sargs.mask_vtcm            = current_mask_vtcm;
                         sargs.mask_vtcm_row_stride = factx.mask_buf_row_stride;
+                        sargs.bias_idx             = current_bias_idx;
                         sargs.slopes               = factx.vtcm_slopes;
 
                         // Run Softmax on HVX (blocking call)
@@ -5621,6 +6054,9 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                                 fa_push_mask_dma_gqa(dma_q, mask, q_start, im3, kv_start, kv_head, G, m_line_bytes, kv_rows, n_rows_q, &factx);
                             }
                         }
+                        if (factx.bias_mode) {
+                            fa_push_bias_idx_dma(dma_q, &factx, q_start, kv_start, kv_rows, n_rows_q, 0);
+                        }
 
                         if (step + 1 < n_active_blocks) {
                             const uint32_t  prefetch_blk   = active_blocks[step + 1];
@@ -5654,6 +6090,9 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                         // Wait for current V DMA and interleave
                         void * curr_v = (void *) dma_queue_pop(dma_q).dst;
                         fa_phase_v_interleave(&factx, kv_rows, v_src_stride, curr_v, factx.vtcm_v_tiles[0], n_tiles_per_bc, kv_start);
+                        if (factx.bias_mode && step == 0) {
+                            dma_queue_pop(dma_q);  // table slab, pushed behind the first block's K/V
+                        }
 
                         // ---- Phase 3: softmax + build_D ----
                         __fp16 * current_mask_vtcm = NULL;
@@ -5664,6 +6103,10 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                                 fa_pop_mask_dma_gqa(dma_q, G);
                                 current_mask_vtcm = factx.vtcm_mask_buf;
                             }
+                        }
+                        const uint8_t * current_bias_idx = NULL;
+                        if (factx.bias_mode) {
+                            current_bias_idx = (const uint8_t *) dma_queue_pop(dma_q).dst;
                         }
 
                         fa_softmax_args_t sargs;
@@ -5681,10 +6124,11 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                         sargs.kv_start             = kv_start;
                         sargs.q_start              = q_start;
                         sargs.ib3                  = ib3;
-                        sargs.has_alibi            = (factx.max_bias != 0.0f) && !blk_all_zero;
+                        sargs.has_alibi            = (factx.max_bias != 0.0f) && (!blk_all_zero || factx.bias_mode != HTP_FA_BIAS_NONE);
                         sargs.mask                 = blk_all_zero ? NULL : mask;
                         sargs.mask_vtcm            = current_mask_vtcm;
                         sargs.mask_vtcm_row_stride = factx.mask_buf_row_stride;
+                        sargs.bias_idx             = current_bias_idx;
                         sargs.slopes               = factx.vtcm_slopes;
                         fa_phase_softmax_and_build_d(&factx, &sargs, n_row_tiles, n_row_tiles_g_br);
 
@@ -5756,6 +6200,12 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                             } else {
                                 fa_push_mask_dma_gqa(dma_q, mask, q_start, im3, b0_start, next_kv_head, G, m_line_bytes, b0_rows, n_rows_q, &factx);
                             }
+                        }
+                        if (factx.bias_mode) {
+                            if (factx.pipeline) {
+                                fa_push_bias_idx_dma(dma_q, &factx, q_start, b0_start, b0_rows, n_rows_q, 0);
+                            }
+                            fa_push_bias_tab_dma(dma_q, &factx, q_start, next_kv_head, n_rows_q);
                         }
                     }
                 }
@@ -5926,8 +6376,16 @@ int op_flash_attn_ext(struct htp_ops_context * octx) {
 
     const bool has_mask  = (mask != NULL);
     const bool has_sinks = (octx->src[4] != NULL);
+    factx.bias_mode      = htp_fa_bias_mode_from_flags(kparams->flags);
+    factx.n_bins         = kparams->n_bins;
+    const bool use_bias  = (factx.bias_mode != HTP_FA_BIAS_NONE);
+    if (use_bias && (!octx->src[6] || !octx->src[7] || factx.n_bins == 0)) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
+
     struct hvx_fa_vtcm_layout L;
-    hvx_fa_vtcm_layout_build(&L, k->ne[0], v->ne[0], factx.is_q_fp32, has_mask, has_sinks, n_head, n_hvx);
+    hvx_fa_vtcm_layout_build_ex(&L, k->ne[0], v->ne[0], factx.is_q_fp32, has_mask, has_sinks, n_head, n_hvx,
+                                use_bias, factx.n_bins, htp_fa_bias_elem_size(factx.bias_mode));
 
     if (L.total_bytes > octx->ctx->vtcm_size) {
         return HTP_STATUS_VTCM_TOO_SMALL;
@@ -5947,6 +6405,13 @@ int op_flash_attn_ext(struct htp_ops_context * octx) {
     factx.spad_m               = VTCM_LAYOUT_PTR_OPTIONAL(uint8_t, base, L.off_m, has_mask);
     factx.spad_a               = VTCM_LAYOUT_PTR(uint8_t, base, L.off_a);
     factx.spad_sinks           = VTCM_LAYOUT_PTR_OPTIONAL(float, base, L.off_sinks, has_sinks);
+    factx.spad_bias_tab        = VTCM_LAYOUT_PTR_OPTIONAL(uint8_t, base, L.off_bias_tab, use_bias);
+    factx.spad_bias_idx        = VTCM_LAYOUT_PTR_OPTIONAL(uint8_t, base, L.off_bias_idx, use_bias);
+    factx.spad_bias_scr        = VTCM_LAYOUT_PTR_OPTIONAL(uint8_t, base, L.off_bias_scr, use_bias);
+    factx.size_bias_row        = L.size_bias_row;
+    factx.size_bias_tab        = L.size_bias_tab;
+    factx.size_bias_idx        = L.size_bias_idx;
+    factx.size_bias_scr        = L.size_bias_scr;
     factx.n_active_blocks      = factx.n_blocks;
     factx.shared_active_blocks = false;
 
@@ -5964,7 +6429,11 @@ int op_flash_attn_ext(struct htp_ops_context * octx) {
         dma_queue_pop(dma_q);
     }
 
-    work_queue_run(octx->ctx->hvx_queue, flash_attn_ext_f16_thread, &factx, n_hvx);
+    const work_queue_func_t thread_fn =
+        (factx.bias_mode == HTP_FA_BIAS_F32) ? flash_attn_ext_f16_thread_bias_f32 :
+        (factx.bias_mode == HTP_FA_BIAS_F16) ? flash_attn_ext_f16_thread_bias_f16 :
+                                               flash_attn_ext_f16_thread;
+    work_queue_run(octx->ctx->hvx_queue, thread_fn, &factx, n_hvx);
 
     return HTP_STATUS_OK;
 }

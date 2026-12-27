@@ -8,6 +8,7 @@
 #include "llama-hparams.h"
 #include "llama-model.h"
 #include "llama-vocab.h"
+#include "models/models.h"
 
 #include <cstdint>
 #include <string>
@@ -83,7 +84,7 @@ void llama_model_saver::add_kv(const enum llm_kv key, const char value) {
 template <typename Container>
 void llama_model_saver::add_kv(const enum llm_kv key, const Container & value, const bool per_layer) {
     GGML_ASSERT(model != nullptr || !per_layer);
-    const size_t n_values = per_layer ? size_t(model->hparams.n_layer) : value.size();
+    const size_t n_values = per_layer ? size_t(model->n_layer_phys()) : value.size();
     GGML_ASSERT(n_values <= value.size());
 
     if (n_values == 0) {
@@ -209,13 +210,16 @@ void llama_model_saver::add_kv_from_model() {
     // add_kv(LLM_KV_GENERAL_SOURCE_URL,                ???);
     // add_kv(LLM_KV_GENERAL_SOURCE_HF_REPO,            ???);
 
-    add_kv(LLM_KV_VOCAB_SIZE,                        vocab.n_tokens());
+    add_kv(LLM_KV_VOCAB_SIZE,                        hparams.n_vocab_padded > 0 ? hparams.n_vocab_padded : vocab.n_tokens());
+    if (hparams.n_vocab_unpadded > 0) {
+        add_kv(LLM_KV_VOCAB_SIZE_UNPADDED,           hparams.n_vocab_unpadded);
+    }
     add_kv(LLM_KV_CONTEXT_LENGTH,                    hparams.n_ctx_train);
     add_kv(LLM_KV_EMBEDDING_LENGTH,                  hparams.n_embd);
     if (hparams.n_embd_out_impl > 0) {
         add_kv(LLM_KV_EMBEDDING_LENGTH_OUT,          hparams.n_embd_out_impl);
     }
-    add_kv(LLM_KV_BLOCK_COUNT,                       hparams.n_layer);
+    add_kv(LLM_KV_BLOCK_COUNT,                       (uint32_t) model->n_layer_phys());
     if (model->arch == LLM_ARCH_DFLASH) {
         add_kv(LLM_KV_TARGET_LAYERS,           model->target_layer_ids);
         add_kv(LLM_KV_DFLASH_BLOCK_SIZE,       hparams.dflash_block_size);
@@ -223,9 +227,41 @@ void llama_model_saver::add_kv_from_model() {
         add_kv(LLM_KV_DFLASH_CONV_GROUP_SIZE,  hparams.dflash_conv_group_size);
         add_kv(LLM_KV_DFLASH_SELECTOR_RANK,    hparams.dflash_selector_rank);
         add_kv(LLM_KV_DFLASH_SELECTOR_TOP_K,   hparams.dflash_selector_top_k);
+        if (hparams.dflash_softcap_post) {
+            add_kv(LLM_KV_DFLASH_SELECTOR_SOFTCAP_AFTER_CORRECTION, hparams.dflash_softcap_post);
+        }
+        if (hparams.dspark_f_rnn) {
+            add_kv(LLM_KV_DFLASH_HAS_MARKOV_CONTEXT, hparams.dspark_f_rnn);
+        }
         if (hparams.n_swa > 0) {
             add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, true);
         }
+    }
+    if (model->arch == LLM_ARCH_INKLING2 || model->arch == LLM_ARCH_INKLING2_LOOP) {
+        const size_t n_phys = (size_t) model->n_layer_phys();
+        std::vector<uint8_t> swa_bool(n_phys);
+        for (size_t i = 0; i < n_phys; ++i) {
+            swa_bool[i] = hparams.swa_layers[i] ? 1 : 0;
+        }
+        gguf_set_arr_data(gguf_ctx, llm_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN).c_str(),
+                GGUF_TYPE_BOOL, swa_bool.data(), swa_bool.size());
+        if (model->arch == LLM_ARCH_INKLING2_LOOP) {
+            const auto & ml = static_cast<const llama_model_inkling2_loop &>(*model);
+            add_kv(LLM_KV_LOOP_START,     ml.core_start);
+            add_kv(LLM_KV_LOOP_END,       ml.core_end);
+            add_kv(LLM_KV_LOOP_COUNT,     ml.n_passes);
+            add_kv(LLM_KV_LOOP_GATE_RANK, ml.gate_rank);
+            add_kv(LLM_KV_LOOP_VARYING,   ml.varying);
+        }
+    }
+    if (hparams.attn_res_block_size > 0) {
+        add_kv(LLM_KV_ATTN_RES_BLOCK_SIZE,           hparams.attn_res_block_size);
+    }
+    if (hparams.situ_beta > 0.0f) {
+        add_kv(LLM_KV_ACTIVATION_SITU_BETA,          hparams.situ_beta);
+    }
+    if (hparams.situ_linear_beta > 0.0f) {
+        add_kv(LLM_KV_ACTIVATION_SITU_LINEAR_BETA,   hparams.situ_linear_beta);
     }
     add_kv(LLM_KV_LEADING_DENSE_BLOCK_COUNT,         hparams.n_layer_dense_lead);
     add_kv(LLM_KV_FEED_FORWARD_LENGTH,               hparams.n_ff_arr, true);
@@ -301,6 +337,14 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,      hparams.indexer_n_head);
     add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,      hparams.indexer_head_size);
     add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,           hparams.indexer_top_k);
+    if (hparams.n_relative > 0) {
+        add_kv(LLM_KV_ATTENTION_RELATIVE_LENGTH,     hparams.n_relative);
+        add_kv(LLM_KV_ATTENTION_RELATIVE_EXTENT,     hparams.n_relative_extent);
+        add_kv(LLM_KV_ATTENTION_QK_CLIP,             hparams.f_qk_clip);
+        add_kv(LLM_KV_ATTENTION_RELATIVE_CLIP,       hparams.f_relative_clip);
+        add_kv(LLM_KV_ATTENTION_LOG_SCALE_FLOOR,     hparams.n_log_scale_floor);
+        add_kv(LLM_KV_ATTENTION_LOG_SCALE_ALPHA,     hparams.f_log_scale_alpha);
+    }
     if (model->arch == LLM_ARCH_QWEN4EXP) {
         std::vector<uint32_t> recurrent(hparams.recurrent_layer_arr.begin(),
                 hparams.recurrent_layer_arr.begin() + hparams.n_layer);
@@ -439,9 +483,10 @@ void llama_model_saver::add_kv_from_model() {
 }
 
 void llama_model_saver::add_tensors_from_model() {
-    // A DFlash draft can borrow embeddings and the output head from its target.
-    // Save only its own weights, including fusion and optional draft heads.
-    if (model->arch == LLM_ARCH_DFLASH) {
+    // DFlash drafts can borrow embeddings/head from target, and Inkling2-Loop stores
+    // loop controller weights in loop_layers outside model->layers; save their own
+    // loaded tensors directly from tensors_by_name.
+    if (model->arch == LLM_ARCH_DFLASH || model->arch == LLM_ARCH_INKLING2_LOOP) {
         for (const auto & entry : model->tensors_by_name) {
             add_tensor(entry.second);
         }
@@ -458,6 +503,7 @@ void llama_model_saver::add_tensors_from_model() {
     add_tensor(model->tok_norm);
     add_tensor(model->tok_norm_b);
     add_tensor(model->output_norm);
+    add_tensor(model->output_res_query);
     add_tensor(model->output_norm_b);
     add_tensor(model->output);
     add_tensor(model->output_b);

@@ -83,6 +83,7 @@ struct llama_hparams {
     struct llama_hparams_convnext convnext;
 
     uint32_t n_shortconv_l_cache  = 0;
+    uint32_t n_sconv_channels     = 0;
 
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_head_arr;
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_head_kv_arr;
@@ -101,14 +102,15 @@ struct llama_hparams {
     uint32_t n_group_used       = 0;
     uint32_t n_group_experts    = 0;
 
-    float    expert_group_scale   = 0.05f;
-    float    expert_weights_scale = 0.0f;
-    bool     expert_weights_norm  = false;
-    uint32_t expert_gating_func   = LLAMA_EXPERT_GATING_FUNC_TYPE_NONE;
-    bool     expert_router_f32    = false;   // compute router logits in F32
-    uint32_t moe_every_n_layers   = 0;
-    uint32_t moe_latent_size      = 0;
-    uint32_t nextn_predict_layers = 0;
+    float    expert_group_scale      = 0.05f;
+    float    expert_weights_scale    = 0.0f;
+    bool     expert_weights_norm     = false;
+    float    expert_weights_norm_eps = 0.0f; // > 0: weights / (sum + eps), else the sum is clamped
+    uint32_t expert_gating_func      = LLAMA_EXPERT_GATING_FUNC_TYPE_NONE;
+    bool     expert_router_f32       = false;   // compute router logits in F32
+    uint32_t moe_every_n_layers      = 0;
+    uint32_t moe_latent_size         = 0;
+    uint32_t nextn_predict_layers    = 0;
 
     bool kv_only_nextn = false; // if true, only the last nextn_predict_layers blocks have a KV cache (MTP head arches)
 
@@ -178,6 +180,19 @@ struct llama_hparams {
     // for hybrid state space models
     std::array<bool, LLAMA_MAX_LAYERS> recurrent_layer_arr;
 
+    // inkling2 / situ / block attention residuals
+    uint32_t attn_res_block_size = 0;
+    float    situ_beta           = 0.0f;
+    float    situ_linear_beta    = 0.0f;
+    uint32_t n_relative          = 0;
+    uint32_t n_relative_extent   = 0;
+    uint32_t n_vocab_unpadded    = 0;
+    uint32_t n_vocab_padded      = 0;
+    uint32_t n_log_scale_floor   = 0;
+    float    f_log_scale_alpha   = 0.0f;
+    float    f_qk_clip           = 0.0f;
+    float    f_relative_clip     = 0.0f;
+
     bool ssm_dt_b_c_rms = false;
 
     float f_clamp_kqv      = 0.0f;
@@ -215,6 +230,8 @@ struct llama_hparams {
     uint32_t dflash_conv_group_size  = 0;
     uint32_t dflash_selector_rank    = 0;
     uint32_t dflash_selector_top_k   = 0;
+    bool     dflash_softcap_post     = false; // DFlash2 softcaps the selector scores instead of the logits
+    bool     dspark_f_rnn            = false; // rnn markov head reads f_rnn context state
 
     // dspine2 / clsm-dflash draft model hyperparameters
     uint32_t dspine_bridge_hops            = UINT32_MAX; // UINT32_MAX = auto-detect from tensors

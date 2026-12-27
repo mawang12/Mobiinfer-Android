@@ -3760,6 +3760,7 @@ ggml_tensor * llama_moe_slot_runtime::layer_dsp_slot_table(int layer, int n_rows
 
 bool llama_moe_slot_runtime::layer_dsp_stage2_eligible(int layer, int n_rows) const {
     if (!pimpl || !pimpl->env.dsp_slot_map_stage2 ||
+        pimpl->model.arch == LLM_ARCH_INKLING2_LOOP ||
         pimpl->decode_window <= 0 || n_rows <= 0 || n_rows > pimpl->window_max_rows ||
         !pimpl->was_window.load(std::memory_order_acquire) ||
         pimpl->shared_decode_cache || pimpl->direct_buft || pimpl->matmul_split > 0 ||

@@ -129,8 +129,9 @@ llama_context::llama_context(
     cparams.kv_page_size        = params.kv_page_size;
     cparams.kv_paged_init_pages = params.kv_paged_init_pages;
 
-    cparams.embeddings_layer_inp.resize(hparams.n_layer, false);
-    embd_layer_inp.resize(hparams.n_layer);
+    // +1 slot for target final-norm output (index n_layer, used by Inkling2 DSpark/DFlash2)
+    cparams.embeddings_layer_inp.resize(hparams.n_layer + 1, false);
+    embd_layer_inp.resize(hparams.n_layer + 1);
 
     cparams.qsa_topk_capture.resize(hparams.n_layer, false);
     qsa_topk_out.resize(hparams.n_layer);
@@ -1655,7 +1656,7 @@ void llama_context::set_embeddings_pre_norm(bool value, bool masked) {
 void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     LLAMA_LOG_DEBUG("%s: lid = %d, enable = %d\n", __func__, lid, enable);
 
-    GGML_ASSERT(lid < model.hparams.n_layer);
+    GGML_ASSERT(lid <= model.hparams.n_layer);
 
     cparams.embeddings_layer_inp[lid] = enable;
 
@@ -4874,6 +4875,10 @@ int32_t llama_context::dflash_selector_decode_chain(
         }
 #endif
 
+        const float post_cap = (model.hparams.dflash_softcap_post && model.hparams.f_final_logit_softcapping > 0.0f)
+            ? model.hparams.f_final_logit_softcapping
+            : 0.0f;
+
         int32_t best_k = 0;
         for (int32_t k = 0; k < top_k; ++k) {
             if (k + 3 < top_k) {
@@ -4884,11 +4889,15 @@ int32_t llama_context::dflash_selector_decode_chain(
             const float dot = next_fast_q8_0
                 ? dflash_sel_dot_q8_0_f32(cond_buf.data(), next_base + (size_t) tok_id * next_nb1, rank)
                 : dflash_sel_dot_f32(cond_buf.data(), dflash_sel_dequant_row(next_t, tok_id, next_buf), rank);
-            scores[k] = dot + unary_row[k] * scale;
+            float sc = dot + unary_row[k] * scale;
 #else
             const float * next_f32 = dflash_sel_dequant_row(next_t, tok_id, next_buf);
-            scores[k] = dflash_sel_dot_f32(cond_buf.data(), next_f32, rank) + unary_row[k] * scale;
+            float sc = dflash_sel_dot_f32(cond_buf.data(), next_f32, rank) + unary_row[k] * scale;
 #endif
+            if (post_cap > 0.0f) {
+                sc = post_cap * std::tanh(sc / post_cap);
+            }
+            scores[k] = sc;
             if (k > 0 && scores[k] > scores[best_k]) {
                 best_k = k;
             }
@@ -4984,6 +4993,9 @@ int32_t llama_context::dflash_selector_score_step(
     cond_buf.resize(rank);
 
     const float scale = dflash_sel.logit_scale != 0.0f ? dflash_sel.logit_scale : 1.0f;
+    const float post_cap = (model.hparams.dflash_softcap_post && model.hparams.f_final_logit_softcapping > 0.0f)
+        ? model.hparams.f_final_logit_softcapping
+        : 0.0f;
     const uint8_t * next_base = (const uint8_t *) next_t->data;
     const size_t    next_nb1  = next_t->nb[1];
 #if defined(__aarch64__)
@@ -5045,11 +5057,15 @@ int32_t llama_context::dflash_selector_score_step(
         const float dot = next_fast_q8_0
             ? dflash_sel_dot_q8_0_f32(cond_buf.data(), next_base + (size_t) tok_id * next_nb1, rank)
             : dflash_sel_dot_f32(cond_buf.data(), dflash_sel_dequant_row(next_t, tok_id, next_buf), rank);
-        out_scores[k] = dot + unary_row[k] * scale;
+        float sc = dot + unary_row[k] * scale;
 #else
         const float * next_f32 = dflash_sel_dequant_row(next_t, tok_id, next_buf);
-        out_scores[k] = dflash_sel_dot_f32(cond_buf.data(), next_f32, rank) + unary_row[k] * scale;
+        float sc = dflash_sel_dot_f32(cond_buf.data(), next_f32, rank) + unary_row[k] * scale;
 #endif
+        if (post_cap > 0.0f) {
+            sc = post_cap * std::tanh(sc / post_cap);
+        }
+        out_scores[k] = sc;
     }
 
     return n_emit;
@@ -5165,6 +5181,12 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
     }
     if (model.arch == LLM_ARCH_DSPINE) {
         return std::max<uint32_t>(4096u, 16u * model.n_tensors());
+    }
+    if (model.arch == LLM_ARCH_INKLING2) {
+        return std::max<uint32_t>(4096u, 32u * model.n_tensors());
+    }
+    if (model.arch == LLM_ARCH_INKLING2_LOOP) {
+        return std::max<uint32_t>(4096u, 64u * model.n_tensors());
     }
     uint32_t res = std::max<uint32_t>(1024u, (model.hparams.dflash_selector_rank ? 12u : 8u)*model.n_tensors());
     for (const auto & lora : model.loras) {
@@ -5308,6 +5330,8 @@ llm_graph_params llama_context::graph_params(
         /*.a4_aux_rows  =*/ dflash_a4_state.aux_rows,
         /*.a4_block_rows=*/ dflash_a4_state.block_rows,
         /*.dflash_fused_inject =*/ !reserve && dflash_fused_inject,
+        /*.dspark_rnn_active   =*/ !reserve && dspark_rnn_state.active,
+        /*.dspark_rnn_n_rows   =*/ !reserve && dspark_rnn_state.active ? dspark_rnn_state.n_rows : 0,
         /*.embeddings_layer_inp_skip =*/ !reserve && embeddings_layer_inp_skip,
         /*.dspine_active           =*/ !reserve && dspine_step_state.active,
         /*.dspine_valid_prev       =*/ dspine_step_state.valid_prev,
@@ -8262,6 +8286,46 @@ void llama_dflash_set_fused_inject(struct llama_context * ctx, bool enable) {
     if (ctx != nullptr) {
         ctx->set_dflash_fused_inject(enable);
     }
+}
+
+void llama_dspark_set_rnn_state(
+        struct llama_context * ctx_dft,
+        const float          * data,
+        int32_t                n_embd,
+        int32_t                n_rows) {
+    if (!ctx_dft) {
+        return;
+    }
+    auto & st = ctx_dft->dspark_rnn_state;
+    if (!data || n_embd <= 0 || n_rows <= 0) {
+        st.active = false;
+        st.n_embd = 0;
+        st.n_rows = 0;
+        st.data.clear();
+        return;
+    }
+    st.active = true;
+    st.n_embd = n_embd;
+    st.n_rows = n_rows;
+    st.data.assign(data, data + (size_t) n_embd * (size_t) n_rows);
+}
+
+void llama_dspark_clear_rnn_state(struct llama_context * ctx_dft) {
+    if (!ctx_dft) {
+        return;
+    }
+    auto & st = ctx_dft->dspark_rnn_state;
+    st.active = false;
+    st.n_embd = 0;
+    st.n_rows = 0;
+}
+
+bool llama_model_dflash_has_markov_context(const struct llama_model * model) {
+    return model && model->hparams.dspark_f_rnn;
+}
+
+bool llama_model_dflash_has_ctx_mix(const struct llama_model * model) {
+    return model && !model->layers.empty() && model->layers[0].dflash_ctx_mix != nullptr;
 }
 
 uint32_t llama_n_aux_rows(const llama_context * ctx) {
