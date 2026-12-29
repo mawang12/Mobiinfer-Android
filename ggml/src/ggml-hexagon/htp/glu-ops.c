@@ -388,6 +388,12 @@ static __attribute__((noinline)) void hvx_geglu_quick_f32_tail(HVX_Vector * rest
 
     _Pragma("clang loop unroll(disable)")
     for (; i < nvec; i++) {
+        // Prevent Hexagon Clang-21 MachinePipeliner from software-pipelining this
+        // 0..3-vector tail loop; on v81/v85 with -enable-xqf-gen=true, pipelining
+        // emits a back-to-back double `v.sf = v.qf32` on the reciprocal denominator.
+#if defined(__hexagon__)
+        asm volatile("" ::: "memory");
+#endif
         HVX_Vector x = vsrc0[i];
         HVX_Vector g = vsrc1[i];
         HVX_Vector scaled_x = hvx_vec_mul_f32_f32(x, v_scale);

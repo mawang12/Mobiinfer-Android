@@ -12,7 +12,10 @@ source_dir=$PWD
 H="$ROOT/ggml/src/ggml-hexagon"
 cd "$tmp"
 T=$H/tests
-sed -e "s|^HEX_DIR=.*|HEX_DIR=$H|" -e "s/PASS: test-decode-mmid-nx-sim/PASS: 33-bin bias chain/g" "$T/run-decode-mmid-nx-sim-test.sh" >sim.sh
+sed -e "s|^HEX_DIR=.*|HEX_DIR=$H|" \
+    -e "s|-O3|-O2 -fvectorize|g" \
+    -e "s|^\"\$HBIN/hexagon-sim\"|python3 \"$T/audit-htp-safety.py\" --checks XQF_FORMAT_MISMATCH --objdump \"\$HBIN/hexagon-llvm-objdump\" --elf \"\$TMP/test-decode-mmid-nx-sim\"\n\"\$HBIN/hexagon-sim\"|" \
+    -e "s/PASS: test-decode-mmid-nx-sim/PASS: 33-bin bias chain/g" "$T/run-decode-mmid-nx-sim-test.sh" >sim.sh
 { echo '#include <hexagon_standalone.h>'; sed '/^int main(/,$d' "$T/test-decode-mmid-nx-sim.c"; } >test-decode-mmid-nx-sim.c
 python3 - <<'PY' >>test-decode-mmid-nx-sim.c
 import numpy as np,os

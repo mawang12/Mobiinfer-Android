@@ -33,6 +33,13 @@ ELF disassembly checks (--elf):
                                      on a reachable non-returning path (catches
                                      Clang-21 hoisted `deallocframe` hazard on
                                      no-red-zone QuRT).
+  7. XQF_FORMAT_MISMATCH     [ERROR] CFG-aware HVX vector format dataflow
+                                     detecting QF32/QF16 registers consumed as
+                                     IEEE SF/HF (or typed SF/HF double-converted
+                                     as QF32/QF16), catching Clang-21
+                                     `-enable-xqf-gen=true` + MachinePipeliner
+                                     epilogue and branch-PHI miscompilations on
+                                     v79/v81/v85.
 
 Usage:
   python3 audit-htp-safety.py --self-test
@@ -50,6 +57,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -1217,6 +1225,372 @@ def find_use_after_deallocframe(
     return hits
 
 
+def find_xqf_format_mismatch(
+    lines: Iterable[str],
+    parsed_funcs: Optional[List[Tuple[str, List[List[Tuple[int, str]]]]]] = None,
+) -> List[Tuple[str, str, str, str, str]]:
+    """
+    CFG-aware HVX vector format dataflow analyzer detecting XQF format mismatches
+    on Hexagon v79/v81/v85 (`-enable-xqf-gen=true`):
+      - QF_USED_AS_SF / QF_USED_AS_HF: a QF32/QF16 register reaches an `.sf`/`.hf`
+        consumer (e.g. `v3.qf32 = vadd(v3.sf, v30.sf)` on v79 or `v3.qf32 = v3.sf`
+        on v81/v85 when a MachinePipeliner remainder loop or branch PHI feeds a raw
+        QF32/QF16 register into an XQF merge block).
+      - SF_USED_AS_QF32 / HF_USED_AS_QF16: a typed IEEE SF/HF register reaches a
+        `.qf32`/`.qf16` consumer (e.g. back-to-back double `v.sf = v.qf32`).
+
+    Returns [(func_name, addr_hex, kind, reg, insn), ...].
+    """
+    funcs = parsed_funcs if parsed_funcs is not None else parse_disasm_functions(lines)
+
+    FMT_ZERO = 0  # exact 0x0 (vxor(v,v) or 0+0): valid in SF, HF, QF32, QF16
+    FMT_SF   = 1
+    FMT_QF32 = 2
+    FMT_HF   = 4
+    FMT_QF16 = 8
+    FMT_STD  = 16  # untyped load / integer / bitwise (valid as SF/HF, not QF32/QF16)
+
+    re_use       = re.compile(r"\b(v\d+(?::\d+)?)\.(sf|qf32|qf16|hf)\b")
+    re_def       = re.compile(r"^(v\d+(?::\d+)?)(?:\.(qf32|sf|hf|qf16|ub|b|uh|h|uw|w|cur|tmp))?$")
+    re_vcopy     = re.compile(r"^v(\d+)$")
+    re_vpair     = re.compile(r"^v(\d+):(\d+)$")
+    re_vcombine  = re.compile(r"^vcombine\(\s*v(\d+)\s*,\s*v(\d+)\s*\)$")
+    re_vmux      = re.compile(r"^vmux\(\s*q\d+\s*,\s*v(\d+)\s*,\s*v(\d+)\s*\)$")
+    re_vxor_zero = re.compile(r"^vxor\(\s*v(\d+)\s*,\s*v(\d+)\s*\)$")
+    re_vadd_sf   = re.compile(r"^v(?:add|sub)\(\s*v(\d+)\.sf\s*,\s*v(\d+)\.sf\s*\)$")
+    re_vconv_sf  = re.compile(r"^v(\d+)\.sf$")
+    re_jump      = re.compile(r"\bjump(?::n?t)?\s+0x([0-9a-fA-F]+)")
+    re_loop0     = re.compile(r"\bloop0\(\s*0x([0-9a-fA-F]+)")
+    re_loop1     = re.compile(r"\bloop1\(\s*0x([0-9a-fA-F]+)")
+    re_if_pred   = re.compile(r"^if\s*\(\s*(!?)(p\d)(?:\.new)?\s*\)\s*")
+    re_pred_def  = re.compile(r"^(p\d)\s*=")
+    re_vtok      = re.compile(r"^v(\d+)(?::(\d+))?$")
+
+    def regs_in_tok(tok: str) -> Tuple[int, ...]:
+        m = re_vtok.match(tok)
+        if not m:
+            return ()
+        if m.group(2):
+            return (int(m.group(1)), int(m.group(2)))
+        return (int(m.group(1)),)
+
+    hits: List[Tuple[str, str, str, str, str]] = []
+
+    for fn, pkts in funcs:
+        n = len(pkts)
+        if n == 0:
+            continue
+        # Fast pre-filter: function must mention qf32 or qf16 somewhere
+        if not any((".qf32" in a or ".qf16" in a) for p in pkts for _, a in p):
+            continue
+
+        addr_to_idx = {p[0][0]: idx for idx, p in enumerate(pkts)}
+        loop0_setups: List[Tuple[int, int]] = []
+        loop1_setups: List[Tuple[int, int]] = []
+        has_jump_target = [False] * n
+        pkt_subinsns: List[List[Tuple[int, str]]] = []
+        pkt_el0 = [False] * n
+        pkt_el1 = [False] * n
+
+        for idx, p in enumerate(pkts):
+            insns: List[Tuple[int, str]] = []
+            for a, asm in p:
+                if ":endloop0" in asm:
+                    pkt_el0[idx] = True
+                if ":endloop1" in asm:
+                    pkt_el1[idx] = True
+                for sub in _parse_packet_subinsns(asm):
+                    insns.append((a, sub))
+                    ml0 = re_loop0.search(sub)
+                    if ml0:
+                        t = int(ml0.group(1), 16)
+                        if t in addr_to_idx:
+                            loop0_setups.append((idx, addr_to_idx[t]))
+                    ml1 = re_loop1.search(sub)
+                    if ml1:
+                        t = int(ml1.group(1), 16)
+                        if t in addr_to_idx:
+                            loop1_setups.append((idx, addr_to_idx[t]))
+                    mj = re_jump.search(sub)
+                    if mj:
+                        t = int(mj.group(1), 16)
+                        if t in addr_to_idx:
+                            has_jump_target[addr_to_idx[t]] = True
+            pkt_subinsns.append(insns)
+
+        succ: List[List[int]] = [[] for _ in range(n)]
+        # parsed entry: (cur_regs, uses, defs, is_call, full_kill_regs, preds_written, is_term)
+        # def kind: 0=const fmt, 1=copy reg, 2=union(r1,r2), 3=qf32_zero_preserving(r1,r2)
+        parsed = []
+
+        for idx, insns in enumerate(pkt_subinsns):
+            has_uncond_jump = False
+            is_ret = False
+            is_call = False
+            cur_regs: Set[int] = set()
+            uses: List[Tuple[int, str, int, int]] = []
+            defs: List[Tuple[int, Optional[Tuple[str, bool]], int, object]] = []
+            preds_written: Set[str] = set()
+
+            for a, sub in insns:
+                if "jumpr r31" in sub or "dealloc_return" in sub:
+                    is_ret = True
+                elif sub.startswith("call ") or sub.startswith("callr "):
+                    is_call = True
+                mj = re_jump.search(sub)
+                if mj:
+                    t = int(mj.group(1), 16)
+                    if t in addr_to_idx:
+                        succ[idx].append(addr_to_idx[t])
+                    if not sub.startswith("if "):
+                        has_uncond_jump = True
+
+                mpd = re_pred_def.match(sub)
+                if mpd:
+                    preds_written.add(mpd.group(1))
+
+                if "+=" in sub or "-=" in sub:
+                    op_sep = "+=" if "+=" in sub else "-="
+                    lhs, rhs = sub.split(op_sep, 1)
+                    lhs, rhs = lhs.strip(), rhs.strip()
+                    mp = re_if_pred.match(lhs)
+                    ptag = (mp.group(2), mp.group(1) == "!") if mp else None
+                    lc = lhs[mp.end() :].strip() if mp else lhs
+                    md = re_def.match(lc)
+                    if md:
+                        dr = regs_in_tok(md.group(1))
+                        dt = md.group(2)
+                        if dt == "qf32":
+                            for r in dr:
+                                uses.append((a, sub, r, 1))
+                                defs.append((r, ptag, 0, FMT_QF32))
+                        elif dt == "qf16":
+                            for r in dr:
+                                uses.append((a, sub, r, 3))
+                                defs.append((r, ptag, 0, FMT_QF16))
+                        else:
+                            for r in dr:
+                                defs.append((r, ptag, 0, FMT_STD))
+                elif "=" in sub:
+                    lhs, rhs = sub.split("=", 1)
+                    lhs, rhs = lhs.strip(), rhs.strip()
+                    mp = re_if_pred.match(lhs)
+                    ptag = (mp.group(2), mp.group(1) == "!") if mp else None
+                    lc = lhs[mp.end() :].strip() if mp else lhs
+                    if not lc.startswith("vmem"):
+                        md = re_def.match(lc)
+                        if md:
+                            dr = regs_in_tok(md.group(1))
+                            dt = md.group(2)
+                            if dt == "cur":
+                                for r in dr:
+                                    cur_regs.add(r)
+                                    defs.append((r, ptag, 0, FMT_STD))
+                            elif dt == "tmp":
+                                for r in dr:
+                                    cur_regs.add(r)
+                            elif dt == "qf32":
+                                mz_add = re_vadd_sf.match(rhs)
+                                mz_conv = re_vconv_sf.match(rhs)
+                                if mz_add and len(dr) == 1:
+                                    defs.append((dr[0], ptag, 3, (int(mz_add.group(1)), int(mz_add.group(2)))))
+                                elif mz_conv and len(dr) == 1:
+                                    sr = int(mz_conv.group(1))
+                                    defs.append((dr[0], ptag, 3, (sr, sr)))
+                                else:
+                                    for r in dr:
+                                        defs.append((r, ptag, 0, FMT_QF32))
+                            elif dt == "qf16":
+                                for r in dr:
+                                    defs.append((r, ptag, 0, FMT_QF16))
+                            elif dt == "sf":
+                                for r in dr:
+                                    defs.append((r, ptag, 0, FMT_SF))
+                            elif dt == "hf":
+                                for r in dr:
+                                    defs.append((r, ptag, 0, FMT_HF))
+                            elif dt is None:
+                                mz = re_vxor_zero.match(rhs)
+                                mc = re_vcopy.match(rhs)
+                                mpair = re_vpair.match(rhs)
+                                mcomb = re_vcombine.match(rhs)
+                                mmux = re_vmux.match(rhs)
+                                if mz and mz.group(1) == mz.group(2):
+                                    for r in dr:
+                                        defs.append((r, ptag, 0, FMT_ZERO))
+                                elif mc and len(dr) == 1:
+                                    defs.append((dr[0], ptag, 1, int(mc.group(1))))
+                                elif mpair and len(dr) == 2:
+                                    defs.append((dr[0], ptag, 1, int(mpair.group(1))))
+                                    defs.append((dr[1], ptag, 1, int(mpair.group(2))))
+                                elif mcomb and len(dr) == 2:
+                                    defs.append((dr[0], ptag, 1, int(mcomb.group(1))))
+                                    defs.append((dr[1], ptag, 1, int(mcomb.group(2))))
+                                elif mmux and len(dr) == 1:
+                                    defs.append((dr[0], ptag, 2, (int(mmux.group(1)), int(mmux.group(2)))))
+                                else:
+                                    for r in dr:
+                                        defs.append((r, ptag, 0, FMT_STD))
+                            else:
+                                for r in dr:
+                                    defs.append((r, ptag, 0, FMT_STD))
+                else:
+                    rhs = sub
+
+                if ".sf" in rhs or ".qf32" in rhs or ".qf16" in rhs or ".hf" in rhs:
+                    for mu in re_use.finditer(rhs):
+                        w = mu.group(2)
+                        wc = 0 if w == "sf" else (1 if w == "qf32" else (2 if w == "hf" else 3))
+                        for r in regs_in_tok(mu.group(1)):
+                            uses.append((a, sub, r, wc))
+
+            if not is_ret and not has_uncond_jump and idx + 1 < n:
+                succ[idx].append(idx + 1)
+            if pkt_el0[idx]:
+                cands = [t for s_i, t in loop0_setups if s_i <= idx and t <= idx]
+                if cands:
+                    succ[idx].append(max(cands))
+            if pkt_el1[idx]:
+                cands = [t for s_i, t in loop1_setups if s_i <= idx and t <= idx]
+                if cands:
+                    succ[idx].append(max(cands))
+
+            by_reg_pred: Dict[Tuple[int, str], Set[bool]] = {}
+            for r, ptag, _, _ in defs:
+                if ptag is not None:
+                    by_reg_pred.setdefault((r, ptag[0]), set()).add(ptag[1])
+            full_kill_regs = {r for (r, _pk), negs in by_reg_pred.items() if len(negs) == 2}
+            parsed.append((cur_regs, uses, defs, is_call, full_kill_regs, preds_written, is_ret or has_uncond_jump))
+
+        # Detect complementary predicate defs (`if (pK) vR = A` ... `if (!pK) vR = B`)
+        # along straight-line packets with no intermediate branch target, jump, call, or write to pK.
+        comp_kill_at: List[List[Tuple[int, int, int, object]]] = [[] for _ in range(n)]
+        for i in range(n):
+            _, _, defs_i, is_call_i, _, _, is_term_i = parsed[i]
+            if is_call_i or is_term_i:
+                continue
+            cond_i: Dict[Tuple[int, str, bool], Tuple[int, object]] = {
+                (r, ptag[0], ptag[1]): (kind, arg)
+                for r, ptag, kind, arg in defs_i
+                if ptag is not None
+            }
+            if not cond_i:
+                continue
+            for j in range(i + 1, n):
+                if has_jump_target[j]:
+                    break
+                _, _, defs_j, is_call_j, _, pw_j, is_term_j = parsed[j]
+                if is_call_j:
+                    break
+                for r, ptag, kind, arg in defs_j:
+                    if ptag is not None:
+                        opp = (r, ptag[0], not ptag[1])
+                        if opp in cond_i:
+                            skind, sarg = cond_i[opp]
+                            comp_kill_at[j].append((r, i, skind, sarg))
+                for pk in pw_j:
+                    for k in [k for k in cond_i if k[1] == pk]:
+                        del cond_i[k]
+                if not cond_i or is_term_j:
+                    break
+
+        has_qf_def = any(
+            (kind == 0 and val in (FMT_QF32, FMT_QF16)) or kind == 3
+            for _, _, defs, _, _, _, _ in parsed
+            for _, _, kind, val in defs
+        )
+        if not has_qf_def:
+            continue
+
+        def eval_def(st: List[int], cur_regs: Set[int], kind: int, val: object) -> int:
+            if kind == 0:
+                return int(val)  # type: ignore[arg-type]
+            if kind == 1:
+                sr = int(val)  # type: ignore[arg-type]
+                return FMT_STD if sr in cur_regs else st[sr]
+            if kind == 2:
+                r1, r2 = val  # type: ignore[misc]
+                f1 = FMT_STD if r1 in cur_regs else st[r1]
+                f2 = FMT_STD if r2 in cur_regs else st[r2]
+                return f1 | f2
+            # kind == 3: vadd/vsub(v1.sf, v2.sf) -> FMT_ZERO if both exact zero, else FMT_QF32
+            r1, r2 = val  # type: ignore[misc]
+            f1 = FMT_STD if r1 in cur_regs else st[r1]
+            f2 = FMT_STD if r2 in cur_regs else st[r2]
+            return FMT_ZERO if (f1 == FMT_ZERO and f2 == FMT_ZERO) else FMT_QF32
+
+        in_state: List[Optional[List[int]]] = [None] * n
+        in_state[0] = [FMT_STD] * 32
+        wl: deque[int] = deque([0])
+        in_wl: Set[int] = {0}
+
+        while wl:
+            idx = wl.popleft()
+            in_wl.discard(idx)
+            st = in_state[idx]
+            assert st is not None
+            cur_regs, _, defs, is_call, full_kill_regs, _, _ = parsed[idx]
+            if is_call:
+                st_out = [FMT_STD] * 32
+            elif not defs and not comp_kill_at[idx]:
+                st_out = st
+            else:
+                st_out = st[:]
+                for r in full_kill_regs:
+                    st_out[r] = 0
+                for r, src_i, skind, sarg in comp_kill_at[idx]:
+                    src_st = in_state[src_i]
+                    if src_st is not None:
+                        st_out[r] = eval_def(src_st, parsed[src_i][0], skind, sarg)
+                for r, ptag, kind, val in defs:
+                    nf = eval_def(st, cur_regs, kind, val)
+                    if ptag is not None:
+                        st_out[r] |= nf
+                    else:
+                        st_out[r] = nf
+            for s in succ[idx]:
+                dst = in_state[s]
+                if dst is None:
+                    in_state[s] = st_out[:]
+                    wl.append(s)
+                    in_wl.add(s)
+                else:
+                    changed = False
+                    for r in range(32):
+                        nv = dst[r] | st_out[r]
+                        if nv != dst[r]:
+                            dst[r] = nv
+                            changed = True
+                    if changed and s not in in_wl:
+                        wl.append(s)
+                        in_wl.add(s)
+
+        seen_fn: Set[Tuple[int, str, str]] = set()
+        for idx in range(n):
+            st = in_state[idx]
+            if st is None:
+                continue
+            cur_regs, uses, _, _, _, _, _ = parsed[idx]
+            for a, sub, r, wc in uses:
+                rf = FMT_STD if r in cur_regs else st[r]
+                kind_str: Optional[str] = None
+                if wc == 0 and (rf & (FMT_QF32 | FMT_QF16)):
+                    kind_str = "QF_USED_AS_SF"
+                elif wc == 2 and (rf & (FMT_QF16 | FMT_QF32)):
+                    kind_str = "QF_USED_AS_HF"
+                elif wc == 1 and (rf & (FMT_SF | FMT_HF | FMT_QF16)):
+                    kind_str = "SF_USED_AS_QF32"
+                elif wc == 3 and (rf & (FMT_HF | FMT_SF | FMT_QF32)):
+                    kind_str = "HF_USED_AS_QF16"
+                if kind_str is not None:
+                    key = (a, kind_str, f"v{r}")
+                    if key not in seen_fn:
+                        seen_fn.add(key)
+                        hits.append((fn, hex(a), kind_str, f"v{r}", sub))
+
+    return hits
+
+
 # ---------------------------------------------------------------------------
 # Objdump Discovery & Drivers
 # ---------------------------------------------------------------------------
@@ -1247,11 +1621,249 @@ def discover_objdump(explicit: Optional[str] = None) -> Optional[str]:
         if os.path.isfile(cand) and os.access(cand, os.X_OK):
             return cand
 
-    for name in ("hexagon-llvm-objdump", "llvm-objdump"):
+    for name in ("hexagon-llvm-objdump", "llvm-objdump", "llvm-objdump-21", "llvm-objdump-20", "llvm-objdump-19", "llvm-objdump-18"):
+        found = shutil.which(name)
+        if found:
+            return found
+    for ver in (21, 20, 19, 18):
+        cand = f"/usr/lib/llvm-{ver}/bin/llvm-objdump"
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _discover_llvm_mc(objdump_bin: str) -> Optional[str]:
+    cand = os.path.join(os.path.dirname(objdump_bin), "llvm-mc")
+    if os.path.isfile(cand) and os.access(cand, os.X_OK):
+        return cand
+    for name in ("llvm-mc", "llvm-mc-21", "llvm-mc-20", "llvm-mc-19", "llvm-mc-18"):
         found = shutil.which(name)
         if found:
             return found
     return None
+
+
+def _disassemble_elf_with_fallback(
+    elf_path: Path,
+    objdump_bin: str,
+) -> Tuple[List[str], List[Tuple[str, List[List[Tuple[int, str]]]]]]:
+    """
+    Disassemble a Hexagon ELF. Uses `hexagon-llvm-objdump` directly when available.
+    When falling back to stock upstream `llvm-objdump` (which tops out at v73 and
+    prints `<unknown>` for v79/v81/v85 dual-HVX packets or v81+ XQF conversions),
+    transparently decodes `<unknown>` packets via raw ELF `.text` words + `llvm-mc`.
+    """
+    is_hex_objdump = os.path.basename(objdump_bin).startswith("hexagon-")
+    cmd = [objdump_bin, "-d", "--no-show-raw-insn"]
+    if not is_hex_objdump:
+        cmd.extend(["--mcpu=hexagonv73", "--mattr=+hvxv73,+hvx-length128b"])
+    cmd.append(str(elf_path))
+
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+    if proc.returncode != 0:
+        raise RuntimeError(f"{objdump_bin} failed on {elf_path} (rc={proc.returncode}): {proc.stderr.strip()}")
+
+    lines = proc.stdout.splitlines()
+    if is_hex_objdump or "<unknown>" not in proc.stdout:
+        return lines, parse_disasm_functions(lines)
+
+    readelf_bin = shutil.which("readelf")
+    llvm_mc_bin = _discover_llvm_mc(objdump_bin)
+    if not readelf_bin or not llvm_mc_bin:
+        return lines, parse_disasm_functions(lines)
+
+    # Extract .text bytes and FUNC symbols from ELF
+    sec = subprocess.check_output([readelf_bin, "-SW", str(elf_path)], text=True, errors="replace")
+    text_va = text_off = text_sz = None
+    for sline in sec.splitlines():
+        if " .text " in sline:
+            parts = sline.split()
+            idx = parts.index(".text")
+            text_va = int(parts[idx + 2], 16)
+            text_off = int(parts[idx + 3], 16)
+            text_sz = int(parts[idx + 4], 16)
+            break
+    if text_va is None or text_off is None or text_sz is None:
+        return lines, parse_disasm_functions(lines)
+
+    syms = subprocess.check_output([readelf_bin, "-sW", str(elf_path)], text=True, errors="replace")
+    elf_funcs: List[Tuple[int, int, str]] = []
+    for sline in syms.splitlines():
+        parts = sline.split()
+        if len(parts) >= 8 and parts[3] == "FUNC":
+            va = int(parts[1], 16)
+            sz = int(parts[2], 0)
+            name = parts[7]
+            if sz > 0 and text_va <= va < text_va + text_sz:
+                elf_funcs.append((va, sz, name))
+    elf_funcs.sort()
+    uniq_funcs: List[Tuple[int, int, str]] = []
+    seen_va: Set[int] = set()
+    for va, sz, name in elf_funcs:
+        if va not in seen_va:
+            seen_va.add(va)
+            uniq_funcs.append((va, sz, name))
+
+    with open(elf_path, "rb") as f:
+        f.seek(text_off)
+        text_bytes = f.read(text_sz)
+
+    # Index already-valid packets from llvm-objdump
+    valid_pkts: Dict[int, List[Tuple[int, str]]] = {}
+    for _, pkts in parse_disasm_functions(lines):
+        for pkt in pkts:
+            if not any("<unknown>" in asm for _, asm in pkt):
+                valid_pkts[pkt[0][0]] = pkt
+
+    # Group raw words into packets and collect words/pairs needing fallback decoding
+    fn_pkts_raw: Dict[int, List[List[Tuple[int, int, int]]]] = {}
+    need_single: Set[int] = set()
+    need_ext_pair: Set[Tuple[int, int]] = set()
+    for va, sz, _ in uniq_funcs:
+        off = va - text_va
+        words = struct.unpack_from(f"<{sz // 4}I", text_bytes, off)
+        pkts_r: List[List[Tuple[int, int, int]]] = []
+        pkt_r: List[Tuple[int, int, int]] = []
+        for i, w in enumerate(words):
+            a = va + 4 * i
+            p = (w >> 14) & 3
+            pkt_r.append((a, w, p))
+            if p == 3 or p == 0:
+                if pkt_r[0][0] not in valid_pkts:
+                    k = 0
+                    while k < len(pkt_r):
+                        pw = pkt_r[k][1]
+                        if (pw >> 28) == 0 and k + 1 < len(pkt_r):
+                            need_ext_pair.add(((pw & ~0xC000) | 0x4000, (pkt_r[k + 1][1] & ~0xC000) | 0xC000))
+                            k += 2
+                        else:
+                            need_single.add((pw & ~0xC000) | 0xC000)
+                            k += 1
+                pkts_r.append(pkt_r)
+                pkt_r = []
+        if pkt_r:
+            pkts_r.append(pkt_r)
+        fn_pkts_raw[va] = pkts_r
+
+    word_asm: Dict[int, str] = {}
+    to_mc_single: List[int] = []
+    for w in sorted(need_single):
+        op = w & ~0xC000
+        if (w >> 28) == 0:
+            word_asm[w] = "immext"
+        elif (op & 0xFFFFE0E0) == 0x1E0D20C0:
+            word_asm[w] = f"v{w & 0x1F}.qf32 = v{(w >> 8) & 0x1F}.sf"
+        elif (op & 0xFFFFE0E0) == 0x1E0C2080:
+            word_asm[w] = f"v{w & 0x1F}.qf16 = v{(w >> 8) & 0x1F}.hf"
+        elif (op & 0xFFFFE0E0) == 0x1E0E2000:
+            word_asm[w] = f"v{w & 0x1F}.qf32 = vfneg(v{(w >> 8) & 0x1F}.sf)"
+        elif (op & 0xFE000000) == 0x28000000 and ((w >> 21) & 1):
+            word_asm[w] = "vmem_store_raw"
+        elif w == 0x7F00C000:
+            word_asm[w] = "nop"
+        else:
+            to_mc_single.append(w)
+
+    def _run_mc_items(items: List[Tuple[int, ...]]) -> Dict[Tuple[int, ...], str]:
+        if not items:
+            return {}
+        mc_lines: List[str] = []
+        item_pcs: List[int] = []
+        cur_pc = 0
+        for tup in items:
+            item_pcs.append(cur_pc)
+            for w in tup:
+                mc_lines.append(" ".join(f"0x{x:02x}" for x in w.to_bytes(4, "little")))
+                cur_pc += 4
+            mc_lines.append("0x00 0xc0 0x00 0x7f")
+            cur_pc += 4
+        mp = subprocess.run(
+            [llvm_mc_bin, "-disassemble", "-triple=hexagon", "-mcpu=hexagonv73", "-mattr=+hvxv73,+hvx-length128b"],
+            input="\n".join(mc_lines) + "\n",
+            text=True,
+            capture_output=True,
+        )
+        mc_pkts: List[str] = []
+        cur: List[str] = []
+        for l in mp.stdout.splitlines():
+            ls = l.strip()
+            if ls == "{":
+                cur = []
+            elif ls == "}":
+                mc_pkts.append(" ; ".join(cur))
+                cur = []
+            elif ls and ls != ".text":
+                cur.append(ls)
+        out_map: Dict[Tuple[int, ...], str] = {}
+        idx = 0
+        for tup, spc in zip(items, item_pcs):
+            if idx < len(mc_pkts) and mc_pkts[idx] == "nop":
+                out_map[tup] = "raw_unknown"
+                idx += 1
+            elif idx + 1 < len(mc_pkts) and mc_pkts[idx + 1] == "nop":
+                txt = mc_pkts[idx]
+                if "jump" in txt or "loop" in txt:
+                    def _strip_spc(m: re.Match[str], base_spc: int = spc) -> str:
+                        val = int(m.group(2), 16)
+                        rel = (val - base_spc) & 0xFFFFFFFF
+                        return f"{m.group(1)}0x{rel:x}"
+
+                    txt = re.sub(r"(\bjump(?::n?t)?\s+)0x([0-9a-fA-F]+)", _strip_spc, txt)
+                    txt = re.sub(r"(\bloop[01]\(\s*)0x([0-9a-fA-F]+)", _strip_spc, txt)
+                out_map[tup] = txt
+                idx += 2
+            else:
+                out_map[tup] = "raw_unknown"
+                while idx < len(mc_pkts) and mc_pkts[idx] != "nop":
+                    idx += 1
+                if idx < len(mc_pkts):
+                    idx += 1
+        return out_map
+
+    for (w,), txt in _run_mc_items([(w,) for w in to_mc_single]).items():
+        word_asm[w] = txt
+    pair_asm = _run_mc_items(sorted(need_ext_pair))
+
+    parsed_out: List[Tuple[str, List[List[Tuple[int, str]]]]] = []
+    for va, _, name in uniq_funcs:
+        fn_pkts: List[List[Tuple[int, str]]] = []
+        for pkt_r in fn_pkts_raw[va]:
+            p0 = pkt_r[0][0]
+            if p0 in valid_pkts:
+                fn_pkts.append(valid_pkts[p0])
+                continue
+            el0 = len(pkt_r) >= 2 and pkt_r[0][2] == 2
+            el1 = len(pkt_r) >= 3 and pkt_r[1][2] == 2
+            suffix = (" :endloop0" if el0 else "") + (" :endloop1" if el1 else "")
+            entries: List[Tuple[int, str]] = []
+            k = 0
+            while k < len(pkt_r):
+                a, w, _ = pkt_r[k]
+                if (w >> 28) == 0 and k + 1 < len(pkt_r):
+                    key = ((w & ~0xC000) | 0x4000, (pkt_r[k + 1][1] & ~0xC000) | 0xC000)
+                    txt = pair_asm.get(key, "raw_unknown")
+                    k += 2
+                else:
+                    wn = (w & ~0xC000) | 0xC000
+                    txt = word_asm.get(wn, "raw_unknown")
+                    k += 1
+                if "jump" in txt or "loop" in txt:
+                    def _patch_rel(m: re.Match[str], base_pc: int = p0) -> str:
+                        rel = int(m.group(2), 16)
+                        if rel >= 0x80000000:
+                            rel -= 0x100000000
+                        return f"{m.group(1)}0x{(base_pc + rel) & 0xFFFFFFFF:x}"
+
+                    txt = re.sub(r"(\bjump(?::n?t)?\s+)0x([0-9a-fA-F]+)", _patch_rel, txt)
+                    txt = re.sub(r"(\bloop[01]\(\s*)0x([0-9a-fA-F]+)", _patch_rel, txt)
+                entries.append((a, txt))
+            if entries:
+                entries[0] = (entries[0][0], "{ " + entries[0][1])
+                entries[-1] = (entries[-1][0], entries[-1][1] + " }" + suffix)
+                fn_pkts.append(entries)
+        parsed_out.append((name, fn_pkts))
+
+    return lines, parsed_out
 
 
 def collect_elf_files(targets: Sequence[str]) -> List[Path]:
@@ -1330,18 +1942,7 @@ def audit_single_elf(
     objdump_bin: str,
     enabled_checks: Set[str],
 ) -> Tuple[List[Finding], Dict[str, object]]:
-    proc = subprocess.run(
-        [objdump_bin, "-d", "--no-show-raw-insn", str(elf_path)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        errors="replace",
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(f"{objdump_bin} failed on {elf_path} (rc={proc.returncode}): {proc.stderr.strip()}")
-
-    lines = proc.stdout.splitlines()
-    parsed = parse_disasm_functions(lines)
+    lines, parsed = _disassemble_elf_with_fallback(elf_path, objdump_bin)
     findings: List[Finding] = []
 
     if "HVX_STACK_OOB_LOAD" in enabled_checks:
@@ -1368,6 +1969,22 @@ def audit_single_elf(
                     message=(
                         f"Memory access via saved stack-frame alias `{reg}` reachable after "
                         f"`deallocframe` (no-red-zone QuRT stack corruption hazard)."
+                    ),
+                    snippet=insn,
+                )
+            )
+
+    if "XQF_FORMAT_MISMATCH" in enabled_checks:
+        for fn, addr, kind, reg, insn in find_xqf_format_mismatch(lines, parsed_funcs=parsed):
+            findings.append(
+                Finding(
+                    check="XQF_FORMAT_MISMATCH",
+                    severity="ERROR",
+                    location=f"{elf_path.name}:{addr}",
+                    function=fn,
+                    message=(
+                        f"HVX XQF format mismatch ({kind}) on `{reg}`: Clang-21 "
+                        f"`-enable-xqf-gen=true` / MachinePipeliner miscompilation hazard."
                     ),
                     snippet=insn,
                 )
@@ -1672,6 +2289,106 @@ static void unguarded_gather(HVX_Vector * dst, const void * base, uint32_t mu, H
         f"got {f_vg_fp}",
     )
 
+    # 13. ELF XQF_FORMAT_MISMATCH positive: v79 compute_scalar_sub_f32 (r8==1 bypass feeds QF32 into vadd.sf)
+    asm_xqf_sub_v79 = """
+000b21dc <compute_scalar_sub_f32_v79>:
+   b21dc: { \tp3 = cmp.gtu(r8,#0x1); if (!p3.new) jump:t 0xb224c <compute_scalar_sub_f32_v79+0x70>
+   b21e0:   \tv3.qf32 = vsub(v25.sf,v0.sf)
+   b21e4:   \tv25.cur = vmem(r10++#0x1) }
+   b21ec: { \tv4.qf32 = vsub(v26.sf,v0.sf)
+   b21f0:   \tv26.cur = vmem(r10++#0x1) }
+   b2204: { \tv4.sf = v4.qf32 }
+   b2240: { \tv29.sf = v3.qf32
+   b2244:   \tv3 = v4
+   b2248:   \tvmem(r28++#0x1) = v29.new }
+   b224c: { \tv30 = vxor(v30,v30) }
+   b2254: { \tv3.qf32 = vadd(v3.sf,v30.sf) }
+   b2258: { \tv31.sf = v3.qf32
+   b225c:   \tvmem(r28++#0x1) = v31.new }
+   b2260: { \tjumpr r31 }
+"""
+    xqf_sub_v79 = find_xqf_format_mismatch(asm_xqf_sub_v79.splitlines())
+    check(
+        len(xqf_sub_v79) == 1 and xqf_sub_v79[0][2] == "QF_USED_AS_SF" and xqf_sub_v79[0][3] == "v3",
+        "ELF XQF_FORMAT_MISMATCH positive (v79 compute_scalar_sub_f32 QF32->vadd.sf)",
+        f"got {xqf_sub_v79}",
+    )
+
+    # 14. ELF XQF_FORMAT_MISMATCH positive: v81 compute_scalar_sub_f16 (r8==1 bypass feeds QF16 into v3.qf16 = v3.hf)
+    asm_xqf_sub_f16_v81 = """
+000b739c <compute_scalar_sub_f16_v81>:
+   b739c: { \tp3 = cmp.gtu(r8,#0x1); if (!p3.new) jump:t 0xb7408 <compute_scalar_sub_f16_v81+0x6c>
+   b73a0:   \tv3.qf16 = vsub(v25.hf,v0.hf)
+   b73a4:   \tv25.cur = vmem(r10++#0x1) }
+   b73ac: { \tv4.qf16 = vsub(v26.hf,v0.hf)
+   b73b0:   \tv26.cur = vmem(r10++#0x1) }
+   b73c0: { \tv4.hf = v4.qf16 }
+   b73fc: { \tv29.hf = v3.qf16
+   b7400:   \tv3 = v4
+   b7404:   \tvmem(r28++#0x1) = v29.new }
+   b7408: { \tr11 = r9
+   b740c:   \tv3.qf16 = v3.hf }
+   b7410: { \tv30.hf = v3.qf16
+   b7414:   \tvmem(r28++#0x1) = v30.new }
+   b7418: { \tjumpr r31 }
+"""
+    xqf_sub_f16 = find_xqf_format_mismatch(asm_xqf_sub_f16_v81.splitlines())
+    check(
+        len(xqf_sub_f16) == 1 and xqf_sub_f16[0][2] == "QF_USED_AS_HF" and xqf_sub_f16[0][3] == "v3",
+        "ELF XQF_FORMAT_MISMATCH positive (v81 compute_scalar_sub_f16 QF16->v3.hf)",
+        f"got {xqf_sub_f16}",
+    )
+
+    # 15. ELF XQF_FORMAT_MISMATCH positive: v81 cpy_thread_f32_f16_sameshape tail + hvx_geglu_quick_f32_tail double convert
+    asm_xqf_tail_and_dbl = """
+00111524 <cpy_tail_v81>:
+  111524: { \tv1:0.qf32 = vmpy(v23.hf,v26.hf) }
+  111528: { \tif (!p1) jump:nt 0x111558
+  11152c:   \tv0.sf = v0.qf32
+  111530:   \tv1.sf = v1.qf32 }
+  111550: { \tjump 0x11155c }
+  111558: { \tv1.qf32 = v0.sf }
+  11155c: { \tr7 = and(r4,#0x7f)
+  111560:   \tv1.qf32 = v1.sf }
+  111574: { \tv25.sf = v1.qf32 }
+  111578: { \tjumpr r31 }
+
+000e9988 <geglu_dbl_conv_v81>:
+   e9988: { \tv26.qf32 = v26.sf }
+   e9998: { \tv26.sf = v26.qf32 }
+   e99a4: { \tv26.sf = v26.qf32 }
+   e99b0: { \tjumpr r31 }
+"""
+    xqf_td = find_xqf_format_mismatch(asm_xqf_tail_and_dbl.splitlines())
+    check(
+        len(xqf_td) == 2
+        and any(h[0] == "cpy_tail_v81" and h[2] == "QF_USED_AS_SF" for h in xqf_td)
+        and any(h[0] == "geglu_dbl_conv_v81" and h[2] == "SF_USED_AS_QF32" for h in xqf_td),
+        "ELF XQF_FORMAT_MISMATCH positive (v81 cpy nloe tail + geglu double Vsf=Vqf32)",
+        f"got {xqf_td}",
+    )
+
+    # 16. ELF XQF_FORMAT_MISMATCH negative: clean loop-free remainder + complementary predicates + zero-init
+    asm_xqf_clean = """
+000c0000 <scalar_sub_clean>:
+   c0000: { \tv0 = vxor(v0,v0)
+   c0004:   \tv30 = vxor(v30,v30) }
+   c0008: { \tv6.qf32 = vadd(v0.sf,v30.sf) }
+   c000c: { \tv6.qf16 = vadd(v6.qf16,v7.qf16) }
+   c0010: { \tv3.qf32 = vsub(v25.sf,v1.sf)
+   c0014:   \tv25.cur = vmem(r10++#0x1) }
+   c0018: { \tv4.sf = v3.qf32
+   c001c:   \tvmem(r28++#0x1) = v4.new }
+   c0020: { \tif (p0) v3 = v0 }
+   c0024: { \tnop }
+   c0028: { \tif (!p0) v3 = v4 }
+   c002c: { \tv5.qf32 = vadd(v3.sf,v1.sf) }
+   c0030: { \tv5.sf = v5.qf32 }
+   c0034: { \tjumpr r31 }
+"""
+    xqf_clean = find_xqf_format_mismatch(asm_xqf_clean.splitlines())
+    check(len(xqf_clean) == 0, "ELF XQF_FORMAT_MISMATCH negative (clean sub + complementary preds + zero-init)", f"got {xqf_clean}")
+
     dt_ms = (time.monotonic() - t0) * 1000.0
     if failures:
         print(f"SELF-TEST FAILED: {len(failures)} failure(s) in {dt_ms:.1f} ms", file=sys.stderr)
@@ -1691,6 +2408,7 @@ ALL_CHECKS = {
     "FUSION_OVERLAP",
     "HVX_STACK_OOB_LOAD",
     "USE_AFTER_DEALLOCFRAME",
+    "XQF_FORMAT_MISMATCH",
 }
 
 

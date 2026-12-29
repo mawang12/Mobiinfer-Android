@@ -76,6 +76,53 @@ int main(void){
         CHECK(sr==HTP_STATUS_OK && bad==0,"sub failure %d",p);
     }
     }
+    {
+        static const uint32_t widths[]={17,31,32,33,34,35,47,63,64,65,160,161};
+        static float sw_in[161*8] __attribute__((aligned(128)));
+        static float sw_out[161*8] __attribute__((aligned(128)));
+        static float sw_sc[8] __attribute__((aligned(128)));
+        for(uint32_t wi=0;wi<sizeof(widths)/sizeof(widths[0]);wi++){
+            const uint32_t B=widths[wi];
+            for(uint32_t M=1;M<=2;M++){
+                const uint32_t nrows=4u*M;
+                for(uint32_t r=0;r<nrows;r++){
+                    sw_sc[r]=0.050071466f+(float)r*0.013f;
+                    for(uint32_t c=0;c<B;c++){
+                        sw_in[r*B+c]=(c==29u)?(sw_sc[r]-7.146597e-5f):((float)((int)((r*7u+c)%19u)-9)*0.125f+0.03095485f);
+                    }
+                }
+                const uint32_t row_bytes=B*(uint32_t)sizeof(float);
+                const uint32_t row_aligned=(row_bytes+127u)&~127u;
+                struct htp_tensor t_in={.type=HTP_TYPE_F32,.data=(uintptr_t)sw_in,.ne={B,4,M,1},.nb={4,row_bytes,4u*row_bytes,nrows*row_bytes},.size=nrows*row_bytes};
+                struct htp_tensor t_sc={.type=HTP_TYPE_F32,.data=(uintptr_t)sw_sc,.ne={1,4,M,1},.nb={4,4,16,4u*nrows},.size=4u*nrows};
+                struct htp_tensor t_out=t_in;
+                t_out.data=(uintptr_t)sw_out;
+                struct htp_ops_context so={0};
+                so.ctx=&ctx;so.op=HTP_OP_SUB;so.src[0]=&t_in;so.src[1]=&t_sc;so.dsts[0]=&t_out;
+                struct htp_binary_kernel_params bp={.kernel_type=HTP_BINARY_KERNEL_SCALAR,.n_hvx=6,.n_srcs=2,.split_at_ne01=1,
+                    .src0_row_size_aligned=row_aligned,.src1_row_size_aligned=128,.dst_row_size_aligned=row_aligned,.src1_size=128};
+                bp.div_ne01=bp.div_ne11=init_fastdiv_values(4);
+                bp.div_ne02=bp.div_ne12=init_fastdiv_values(M);
+                bp.div_ne012=init_fastdiv_values(nrows);bp.div_ne13=init_fastdiv_values(1);
+                struct htp_binary_vtcm_layout layout;
+                htp_binary_vtcm_layout_build(&layout,&bp,ctx.vtcm_size);
+                bp.rows_per_buffer=layout.rows_per_buffer;bp.vtcm_size=layout.total_bytes;
+                memcpy(so.kernel_params,&bp,sizeof(bp));
+                memset(sw_out,255,sizeof(sw_out));
+                int sr=op_binary(&so);
+                int bad=0;float mx=0;
+                for(uint32_t r=0;r<nrows;r++){
+                    for(uint32_t c=0;c<B;c++){
+                        float got=sw_out[r*B+c],ref=sw_in[r*B+c]-sw_sc[r];
+                        float d=fabsf(got-ref);
+                        if(!isfinite(got)||!(d<1e-5f))bad++;
+                        if(isfinite(d)&&d>mx)mx=d;
+                    }
+                }
+                CHECK(sr==HTP_STATUS_OK && bad==0,"sub sweep B=%u M=%u bad=%d mx=%g",(unsigned)B,(unsigned)M,bad,mx);
+            }
+        }
+    }
     if(g_failures)return 1;
     printf("PASS: 33-bin bias chain\n");return 0;
 }

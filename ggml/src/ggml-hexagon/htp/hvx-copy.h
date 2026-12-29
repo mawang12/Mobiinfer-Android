@@ -160,9 +160,23 @@ static inline void hvx_copy_f32_uu(uint8_t * restrict dst, const uint8_t * restr
                                                                                     \
         uint32_t i = 0;                                                             \
                                                                                     \
-        _Pragma("unroll(4)")                                                        \
-        for (; i < nvec; i++) {                                                     \
+        /* Explicit 4x unroll + loop-free 0..3 remainder avoids Hexagon Clang-21 */ \
+        /* MachinePipeliner + -enable-xqf-gen=true epilogue miscompilation.      */ \
+        _Pragma("clang loop unroll(disable)")                                       \
+        for (; i + 4u <= nvec; i += 4u) {                                           \
+            vdst[i + 0] = hvx_vec_f32_to_f16(vsrc[(i + 0)*2+0], vsrc[(i + 0)*2+1]); \
+            vdst[i + 1] = hvx_vec_f32_to_f16(vsrc[(i + 1)*2+0], vsrc[(i + 1)*2+1]); \
+            vdst[i + 2] = hvx_vec_f32_to_f16(vsrc[(i + 2)*2+0], vsrc[(i + 2)*2+1]); \
+            vdst[i + 3] = hvx_vec_f32_to_f16(vsrc[(i + 3)*2+0], vsrc[(i + 3)*2+1]); \
+        }                                                                           \
+        if (i + 2u <= nvec) {                                                       \
+            vdst[i + 0] = hvx_vec_f32_to_f16(vsrc[(i + 0)*2+0], vsrc[(i + 0)*2+1]); \
+            vdst[i + 1] = hvx_vec_f32_to_f16(vsrc[(i + 1)*2+0], vsrc[(i + 1)*2+1]); \
+            i += 2u;                                                                \
+        }                                                                           \
+        if (i < nvec) {                                                             \
             vdst[i] = hvx_vec_f32_to_f16(vsrc[i*2+0], vsrc[i*2+1]);                 \
+            i += 1u;                                                                \
         }                                                                           \
         if (nloe) {                                                                 \
             HVX_Vector v = hvx_vec_f32_to_f16(vsrc[i*2+0], vsrc[i*2+1]);            \
@@ -210,27 +224,59 @@ static inline void hvx_copy_f16_f32_uu(uint8_t * restrict dst, const uint8_t * r
                                                                                     \
         uint32_t i = 0;                                                             \
                                                                                     \
-        _Pragma("unroll(4)")                                                        \
-        for (i = 0; i < nvec; ++i) {                                                \
-            HVX_VectorPair p = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(vsrc[i]), one); \
-            vdst[i*2]   = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(p));                        \
-            vdst[i*2+1] = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(p));                        \
+        /* Explicit 4x unroll + loop-free 0..3 remainder avoids Hexagon Clang-21 */ \
+        /* MachinePipeliner + -enable-xqf-gen=true epilogue miscompilation on    */ \
+        /* v79/v81/v85 (QF32 reinterpreted as SF and double Vsf=Vqf32).          */ \
+        _Pragma("clang loop unroll(disable)")                                       \
+        for (i = 0; i + 4u <= nvec; i += 4u) {                                      \
+            HVX_VectorPair p0 = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(vsrc[i + 0]), one); \
+            HVX_VectorPair p1 = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(vsrc[i + 1]), one); \
+            HVX_VectorPair p2 = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(vsrc[i + 2]), one); \
+            HVX_VectorPair p3 = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(vsrc[i + 3]), one); \
+            vdst[(i + 0)*2 + 0] = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(p0));               \
+            vdst[(i + 0)*2 + 1] = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(p0));               \
+            vdst[(i + 1)*2 + 0] = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(p1));               \
+            vdst[(i + 1)*2 + 1] = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(p1));               \
+            vdst[(i + 2)*2 + 0] = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(p2));               \
+            vdst[(i + 2)*2 + 1] = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(p2));               \
+            vdst[(i + 3)*2 + 0] = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(p3));               \
+            vdst[(i + 3)*2 + 1] = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(p3));               \
+        }                                                                           \
+        if (i + 2u <= nvec) {                                                       \
+            HVX_VectorPair p0 = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(vsrc[i + 0]), one); \
+            HVX_VectorPair p1 = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(vsrc[i + 1]), one); \
+            vdst[(i + 0)*2 + 0] = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(p0));               \
+            vdst[(i + 0)*2 + 1] = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(p0));               \
+            vdst[(i + 1)*2 + 0] = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(p1));               \
+            vdst[(i + 1)*2 + 1] = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(p1));               \
+            i += 2u;                                                                \
+        }                                                                           \
+        if (i < nvec) {                                                             \
+            HVX_VectorPair p0 = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(vsrc[i]), one);\
+            vdst[i*2 + 0] = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(p0));                     \
+            vdst[i*2 + 1] = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(p0));                     \
+            i += 1u;                                                                \
         }                                                                           \
                                                                                     \
         if (nloe) {                                                                 \
+            /* Convert both halves to IEEE SF and select the tail vector via     */ \
+            /* branchless vmux in the same block so Clang-21 -enable-xqf-gen=true*/ \
+            /* cannot sink Vsf_equals_Vqf32 or form a mixed QF32/SF PHI across   */ \
+            /* `if (nloe >= 32)` on v79/v81/v85.                                 */ \
             HVX_VectorPair p = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(vsrc[i]), one); \
-                                                                                    \
-            HVX_Vector vd = Q6_V_lo_W(p);                                           \
+            HVX_Vector vlo = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(p));                     \
+            HVX_Vector vhi = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(p));                     \
+            HVX_VectorPred p_hi = Q6_Q_vcmp_gt_VwVw(Q6_V_vsplat_R((int32_t) nloe),  \
+                                                    Q6_V_vsplat_R(31));             \
+            HVX_Vector vtail = Q6_V_vmux_QVV(p_hi, vhi, vlo);                       \
             i = 2 * i;                                                              \
                                                                                     \
             if (nloe >= 32) {                                                       \
-                vdst[i] = Q6_Vsf_equals_Vqf32(vd);                                  \
-                nloe -= 32; ++i; vd = Q6_V_hi_W(p);                                 \
+                vdst[i] = vlo;                                                      \
+                nloe -= 32; ++i;                                                    \
             }                                                                       \
-                                                                                    \
             if (nloe) {                                                             \
-                vd = Q6_Vsf_equals_Vqf32(vd);                                       \
-                hvx_vec_store_u(&vdst[i], nloe * sizeof(float), vd);                \
+                hvx_vec_store_u(&vdst[i], nloe * sizeof(float), vtail);             \
             }                                                                       \
         }                                                                           \
     } while(0)

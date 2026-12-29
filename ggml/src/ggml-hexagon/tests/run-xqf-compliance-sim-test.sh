@@ -174,6 +174,7 @@ if xqf_hits:
 if total_xqf > 0 or cur_qf32_hits:
     sys.exit(1)
 PY
+    python3 "$HERE/audit-htp-safety.py" --checks XQF_FORMAT_MISMATCH --objdump "$HBIN/hexagon-llvm-objdump" --elf "$elf"
 }
 
 if [ "${1:-}" = "--audit-so" ]; then
@@ -204,7 +205,7 @@ if [ ! -x "$HBIN/hexagon-clang" ] || [ ! -x "$HBIN/hexagon-sim" ]; then
     exit 1
 fi
 
-ARCHS="${1:-v73 v79 v81}"
+ARCHS="${*:-v73 v79 v81}"
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/hex-xqf-sim.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/stubs"

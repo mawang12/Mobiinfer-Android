@@ -3662,8 +3662,20 @@ static void transfer_output_chunk_fp16_to_fp32_scattered_dma(
 
         if (has_r1) {
             HVX_Vector * restrict out1 = (HVX_Vector *) __builtin_assume_aligned(spad[curr] + spad_row_bytes, 128);
-            #pragma unroll(4)
-            for (size_t c0 = 0; c0 < n_c_tiles; ++c0) {
+            // Explicit 2x unroll + scalar tail avoids the Clang-21 MachinePipeliner +
+            // -enable-xqf-gen=true epilogue bug on v79/v81/v85 at n_c_tiles % 4 == 1.
+            size_t c0 = 0;
+            #pragma clang loop unroll(disable)
+            for (; c0 + 1 < n_c_tiles; c0 += 2) {
+                const HVX_VectorPair vp0 = hvx_vec_f16_to_f32_shuff(tile_ptr[0]);
+                const HVX_VectorPair vp1 = hvx_vec_f16_to_f32_shuff(tile_ptr[tile_vstride]);
+                tile_ptr += 2 * tile_vstride;
+                out0[c0 + 0] = Q6_V_lo_W(vp0);
+                out1[c0 + 0] = Q6_V_hi_W(vp0);
+                out0[c0 + 1] = Q6_V_lo_W(vp1);
+                out1[c0 + 1] = Q6_V_hi_W(vp1);
+            }
+            if (c0 < n_c_tiles) {
                 const HVX_VectorPair vp = hvx_vec_f16_to_f32_shuff(*tile_ptr);
                 tile_ptr += tile_vstride;
                 out0[c0] = Q6_V_lo_W(vp);
@@ -3675,8 +3687,16 @@ static void transfer_output_chunk_fp16_to_fp32_scattered_dma(
             dma_queue_push(dma_q, dma_make_data(d1, spad[curr] + spad_row_bytes), row_bytes, row_bytes, row_bytes, 1);
             in_flight[curr] = 2u;
         } else {
-            #pragma unroll(4)
-            for (size_t c0 = 0; c0 < n_c_tiles; ++c0) {
+            size_t c0 = 0;
+            #pragma clang loop unroll(disable)
+            for (; c0 + 1 < n_c_tiles; c0 += 2) {
+                const HVX_VectorPair vp0 = hvx_vec_f16_to_f32_shuff(tile_ptr[0]);
+                const HVX_VectorPair vp1 = hvx_vec_f16_to_f32_shuff(tile_ptr[tile_vstride]);
+                tile_ptr += 2 * tile_vstride;
+                out0[c0 + 0] = Q6_V_lo_W(vp0);
+                out0[c0 + 1] = Q6_V_lo_W(vp1);
+            }
+            if (c0 < n_c_tiles) {
                 const HVX_VectorPair vp = hvx_vec_f16_to_f32_shuff(*tile_ptr);
                 tile_ptr += tile_vstride;
                 out0[c0] = Q6_V_lo_W(vp);
@@ -3729,17 +3749,37 @@ static void transfer_output_chunk_fp16_to_fp32_scattered(
             if ((((uintptr_t) output_row0 | (uintptr_t) output_row1) & 127u) == 0) {
                 HVX_Vector * restrict out0 = (HVX_Vector *) __builtin_assume_aligned(output_row0, 128);
                 HVX_Vector * restrict out1 = (HVX_Vector *) __builtin_assume_aligned(output_row1, 128);
-                #pragma unroll(4)
-                for (size_t c0 = 0; c0 < n_c_tiles; ++c0) {
-                    HVX_VectorPair vp = hvx_vec_f16_to_f32_shuff(*tile_ptr);
+                size_t c0 = 0;
+                #pragma clang loop unroll(disable)
+                for (; c0 + 1 < n_c_tiles; c0 += 2) {
+                    const HVX_VectorPair vp0 = hvx_vec_f16_to_f32_shuff(tile_ptr[0]);
+                    const HVX_VectorPair vp1 = hvx_vec_f16_to_f32_shuff(tile_ptr[tile_vstride]);
+                    tile_ptr += 2 * tile_vstride;
+                    out0[c0 + 0] = Q6_V_lo_W(vp0);
+                    out1[c0 + 0] = Q6_V_hi_W(vp0);
+                    out0[c0 + 1] = Q6_V_lo_W(vp1);
+                    out1[c0 + 1] = Q6_V_hi_W(vp1);
+                }
+                if (c0 < n_c_tiles) {
+                    const HVX_VectorPair vp = hvx_vec_f16_to_f32_shuff(*tile_ptr);
                     tile_ptr += tile_vstride;
                     out0[c0] = Q6_V_lo_W(vp);
                     out1[c0] = Q6_V_hi_W(vp);
                 }
             } else {
-                #pragma unroll(4)
-                for (size_t c0 = 0; c0 < n_c_tiles; ++c0) {
-                    HVX_VectorPair vp = hvx_vec_f16_to_f32_shuff(*tile_ptr);
+                size_t c0 = 0;
+                #pragma clang loop unroll(disable)
+                for (; c0 + 1 < n_c_tiles; c0 += 2) {
+                    const HVX_VectorPair vp0 = hvx_vec_f16_to_f32_shuff(tile_ptr[0]);
+                    const HVX_VectorPair vp1 = hvx_vec_f16_to_f32_shuff(tile_ptr[tile_vstride]);
+                    tile_ptr += 2 * tile_vstride;
+                    hvx_vmemu(output_row0 + (c0 + 0) * HTP_MM_HMX_TILE_N_COLS) = Q6_V_lo_W(vp0);
+                    hvx_vmemu(output_row1 + (c0 + 0) * HTP_MM_HMX_TILE_N_COLS) = Q6_V_hi_W(vp0);
+                    hvx_vmemu(output_row0 + (c0 + 1) * HTP_MM_HMX_TILE_N_COLS) = Q6_V_lo_W(vp1);
+                    hvx_vmemu(output_row1 + (c0 + 1) * HTP_MM_HMX_TILE_N_COLS) = Q6_V_hi_W(vp1);
+                }
+                if (c0 < n_c_tiles) {
+                    const HVX_VectorPair vp = hvx_vec_f16_to_f32_shuff(*tile_ptr);
                     tile_ptr += tile_vstride;
                     hvx_vmemu(output_row0 + c0 * HTP_MM_HMX_TILE_N_COLS) = Q6_V_lo_W(vp);
                     hvx_vmemu(output_row1 + c0 * HTP_MM_HMX_TILE_N_COLS) = Q6_V_hi_W(vp);
@@ -3748,16 +3788,32 @@ static void transfer_output_chunk_fp16_to_fp32_scattered(
         } else {
             if (((uintptr_t) output_row0 & 127u) == 0) {
                 HVX_Vector * restrict out0 = (HVX_Vector *) __builtin_assume_aligned(output_row0, 128);
-                #pragma unroll(4)
-                for (size_t c0 = 0; c0 < n_c_tiles; ++c0) {
-                    HVX_VectorPair vp = hvx_vec_f16_to_f32_shuff(*tile_ptr);
+                size_t c0 = 0;
+                #pragma clang loop unroll(disable)
+                for (; c0 + 1 < n_c_tiles; c0 += 2) {
+                    const HVX_VectorPair vp0 = hvx_vec_f16_to_f32_shuff(tile_ptr[0]);
+                    const HVX_VectorPair vp1 = hvx_vec_f16_to_f32_shuff(tile_ptr[tile_vstride]);
+                    tile_ptr += 2 * tile_vstride;
+                    out0[c0 + 0] = Q6_V_lo_W(vp0);
+                    out0[c0 + 1] = Q6_V_lo_W(vp1);
+                }
+                if (c0 < n_c_tiles) {
+                    const HVX_VectorPair vp = hvx_vec_f16_to_f32_shuff(*tile_ptr);
                     tile_ptr += tile_vstride;
                     out0[c0] = Q6_V_lo_W(vp);
                 }
             } else {
-                #pragma unroll(4)
-                for (size_t c0 = 0; c0 < n_c_tiles; ++c0) {
-                    HVX_VectorPair vp = hvx_vec_f16_to_f32_shuff(*tile_ptr);
+                size_t c0 = 0;
+                #pragma clang loop unroll(disable)
+                for (; c0 + 1 < n_c_tiles; c0 += 2) {
+                    const HVX_VectorPair vp0 = hvx_vec_f16_to_f32_shuff(tile_ptr[0]);
+                    const HVX_VectorPair vp1 = hvx_vec_f16_to_f32_shuff(tile_ptr[tile_vstride]);
+                    tile_ptr += 2 * tile_vstride;
+                    hvx_vmemu(output_row0 + (c0 + 0) * HTP_MM_HMX_TILE_N_COLS) = Q6_V_lo_W(vp0);
+                    hvx_vmemu(output_row0 + (c0 + 1) * HTP_MM_HMX_TILE_N_COLS) = Q6_V_lo_W(vp1);
+                }
+                if (c0 < n_c_tiles) {
+                    const HVX_VectorPair vp = hvx_vec_f16_to_f32_shuff(*tile_ptr);
                     tile_ptr += tile_vstride;
                     hvx_vmemu(output_row0 + c0 * HTP_MM_HMX_TILE_N_COLS) = Q6_V_lo_W(vp);
                 }

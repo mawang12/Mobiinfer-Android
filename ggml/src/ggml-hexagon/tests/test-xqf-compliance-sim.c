@@ -21,6 +21,8 @@
 #include <string.h>
 
 #include "hvx-base.h"
+#include "hvx-arith.h"
+#include "hvx-copy.h"
 #include "hvx-norm.h"
 #include "xqf_kernels_extracted.h"
 
@@ -308,12 +310,173 @@ static int test_rms_norm_f32(void) {
     return 0;
 }
 
+__attribute__((noinline))
+static void run_sub_scalar_f32(uint8_t * restrict dst, const uint8_t * restrict src, float val, uint32_t n) {
+    hvx_sub_scalar_f32_aa(dst, src, val, n);
+}
+
+__attribute__((noinline))
+static void run_add_scalar_f32(uint8_t * restrict dst, const uint8_t * restrict src, float val, uint32_t n) {
+    hvx_add_scalar_f32_aa(dst, src, val, n);
+}
+
+__attribute__((noinline))
+static void run_mul_scalar_f32(uint8_t * restrict dst, const uint8_t * restrict src, float val, uint32_t n) {
+    hvx_mul_scalar_f32_aa(dst, src, val, n);
+}
+
+__attribute__((noinline))
+static void run_sub_f32(uint8_t * restrict dst, const uint8_t * restrict src0, const uint8_t * restrict src1, uint32_t n) {
+    hvx_sub_f32_aaa(dst, src0, src1, n);
+}
+
+__attribute__((noinline))
+static void run_sub_scalar_f16(uint8_t * restrict dst, const uint8_t * restrict src, _Float16 val, uint32_t n) {
+    hvx_sub_scalar_f16_aa(dst, src, val, n);
+}
+
+__attribute__((noinline))
+static void run_copy_f32_f16(uint8_t * restrict dst, const uint8_t * restrict src, uint32_t n) {
+    hvx_copy_f32_f16_aa(dst, src, n);
+}
+
+static int test_scalar_sub_f32(void) {
+    // Sweep widths covering nvec % 4 == 0, 1, 2, 3 and nloe tails (specifically 32, 33, 34, 63, 160, 161
+    // where Clang-21 -enable-xqf-gen=true + MachinePipeliner previously corrupted nvec % 4 == 1).
+    static const uint32_t widths[] = { 1, 17, 31, 32, 33, 34, 35, 63, 64, 65, 96, 127, 128, 129, 160, 161 };
+    static float src0[192] __attribute__((aligned(128)));
+    static float src1[192] __attribute__((aligned(128)));
+    static float dst[192]  __attribute__((aligned(128)));
+
+    const float scalar = 0.050071466f;
+    for (uint32_t i = 0; i < 192; ++i) {
+        if (i == 29u) {
+            // Exact small negative difference (-7.146597e-5) that turned into canonical qNaN 0xffffffff
+            src0[i] = 0.05f;
+        } else if (i == 5u) {
+            // Positive difference (~0.03095485) that turned into ~1.3459e+38
+            src0[i] = 0.081026316f;
+        } else if (i == 0u) {
+            src0[i] = scalar; // exact cancellation -> 0.0f
+        } else {
+            src0[i] = (float) ((int) (i % 19u) - 9) * 0.125f + 0.03125f;
+        }
+        src1[i] = (float) ((int) ((i * 5u) % 13u) - 6) * 0.25f;
+    }
+
+    for (uint32_t wi = 0; wi < sizeof(widths) / sizeof(widths[0]); ++wi) {
+        const uint32_t n = widths[wi];
+        memset(dst, 0xff, sizeof(dst));
+        run_sub_scalar_f32((uint8_t *) dst, (const uint8_t *) src0, scalar, n);
+        for (uint32_t i = 0; i < n; ++i) {
+            const float ref = src0[i] - scalar;
+            if (!isfinite(dst[i]) || fabsf(dst[i] - ref) > 1e-6f) {
+                fprintf(stderr, "FAIL sub_scalar_f32 n=%u i=%u: got=%g (%08lx) ref=%g (%08lx)\n",
+                        (unsigned) n, (unsigned) i, (double) dst[i], (unsigned long) f2u(dst[i]),
+                        (double) ref, (unsigned long) f2u(ref));
+                return 1;
+            }
+        }
+
+        memset(dst, 0xff, sizeof(dst));
+        run_add_scalar_f32((uint8_t *) dst, (const uint8_t *) src0, scalar, n);
+        for (uint32_t i = 0; i < n; ++i) {
+            const float ref = src0[i] + scalar;
+            if (!isfinite(dst[i]) || fabsf(dst[i] - ref) > 1e-6f) {
+                fprintf(stderr, "FAIL add_scalar_f32 n=%u i=%u: got=%g ref=%g\n",
+                        (unsigned) n, (unsigned) i, (double) dst[i], (double) ref);
+                return 1;
+            }
+        }
+
+        memset(dst, 0xff, sizeof(dst));
+        run_mul_scalar_f32((uint8_t *) dst, (const uint8_t *) src0, scalar, n);
+        for (uint32_t i = 0; i < n; ++i) {
+            const float ref = src0[i] * scalar;
+            if (!isfinite(dst[i]) || fabsf(dst[i] - ref) > 1e-6f) {
+                fprintf(stderr, "FAIL mul_scalar_f32 n=%u i=%u: got=%g ref=%g\n",
+                        (unsigned) n, (unsigned) i, (double) dst[i], (double) ref);
+                return 1;
+            }
+        }
+
+        memset(dst, 0xff, sizeof(dst));
+        run_sub_f32((uint8_t *) dst, (const uint8_t *) src0, (const uint8_t *) src1, n);
+        for (uint32_t i = 0; i < n; ++i) {
+            const float ref = src0[i] - src1[i];
+            if (!isfinite(dst[i]) || fabsf(dst[i] - ref) > 1e-6f) {
+                fprintf(stderr, "FAIL sub_f32 n=%u i=%u: got=%g ref=%g\n",
+                        (unsigned) n, (unsigned) i, (double) dst[i], (double) ref);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int test_scalar_sub_f16(void) {
+    static const uint32_t widths[] = { 1, 17, 63, 64, 65, 66, 127, 128, 129, 192, 256, 320, 321 };
+    static _Float16 src[384] __attribute__((aligned(128)));
+    static _Float16 dst[384] __attribute__((aligned(128)));
+
+    const _Float16 scalar = (_Float16) 0.125f;
+    for (uint32_t i = 0; i < 384; ++i) {
+        src[i] = (_Float16) (((int) (i % 15u) - 7) * 0.25f + 0.0625f);
+    }
+
+    for (uint32_t wi = 0; wi < sizeof(widths) / sizeof(widths[0]); ++wi) {
+        const uint32_t n = widths[wi];
+        memset(dst, 0xff, sizeof(dst));
+        run_sub_scalar_f16((uint8_t *) dst, (const uint8_t *) src, scalar, n);
+        for (uint32_t i = 0; i < n; ++i) {
+            const float got = (float) dst[i];
+            const float ref = (float) ((_Float16) ((float) src[i] - (float) scalar));
+            if (!isfinite(got) || fabsf(got - ref) > 1e-2f) {
+                fprintf(stderr, "FAIL sub_scalar_f16 n=%u i=%u: got=%g ref=%g\n",
+                        (unsigned) n, (unsigned) i, (double) got, (double) ref);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int test_copy_f32_f16(void) {
+    // Sweep widths covering nvec % 4 == 0, 1, 2, 3 AND 1 <= nloe <= 31, nloe == 32, 33 <= nloe <= 63
+    static const uint32_t widths[] = { 1, 17, 31, 32, 33, 63, 64, 65, 95, 96, 97, 128, 129, 160, 191, 192, 256, 320, 384 };
+    static __fp16 src[384] __attribute__((aligned(128)));
+    static float  dst[384] __attribute__((aligned(128)));
+
+    for (uint32_t i = 0; i < 384; ++i) {
+        src[i] = (__fp16) (((int) (i % 17u) - 8) * 0.5f);
+    }
+
+    for (uint32_t wi = 0; wi < sizeof(widths) / sizeof(widths[0]); ++wi) {
+        const uint32_t n = widths[wi];
+        memset(dst, 0xff, sizeof(dst));
+        run_copy_f32_f16((uint8_t *) dst, (const uint8_t *) src, n);
+        for (uint32_t i = 0; i < n; ++i) {
+            const float ref = (float) src[i];
+            if (!isfinite(dst[i]) || fabsf(dst[i] - ref) > 1e-5f) {
+                fprintf(stderr, "FAIL copy_f32_f16 n=%u i=%u: got=%g (%08lx) ref=%g (%08lx)\n",
+                        (unsigned) n, (unsigned) i, (double) dst[i], (unsigned long) f2u(dst[i]),
+                        (double) ref, (unsigned long) f2u(ref));
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 int main(void) {
     if (test_f16_to_f32() != 0) return 1;
     if (test_ssm_conv_direct_snap_conv4() != 0) return 1;
     if (test_ssm_conv_decode_4() != 0) return 1;
     if (test_fwht_f32() != 0) return 1;
     if (test_rms_norm_f32() != 0) return 1;
+    if (test_scalar_sub_f32() != 0) return 1;
+    if (test_scalar_sub_f16() != 0) return 1;
+    if (test_copy_f32_f16() != 0) return 1;
     printf("PASS: all XQF32 compliance tests passed (HVX v%d)\n", __HVX_ARCH__);
     return 0;
 }

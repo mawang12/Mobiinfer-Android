@@ -28,9 +28,25 @@
                                                                                           \
         uint32_t i = 0;                                                                   \
                                                                                           \
-        _Pragma("unroll(4)")                                                              \
-        for (; i < nvec; i++) {                                                           \
+        /* Explicit 4x unroll + loop-free 0..3 remainder avoids a Hexagon Clang-21 */     \
+        /* MachinePipeliner + -enable-xqf-gen=true bug on v79/v81/v85 where a      */     \
+        /* pipelined remainder loop jumps to its epilogue merge with raw QF32/QF16 */     \
+        /* bits and reinterprets them as IEEE SF/HF.                               */     \
+        _Pragma("clang loop unroll(disable)")                                             \
+        for (; i + 4u <= nvec; i += 4u) {                                                 \
+            vdst[i + 0] = vec_op(vsrc0[i + 0], vsrc1[i + 0]);                             \
+            vdst[i + 1] = vec_op(vsrc0[i + 1], vsrc1[i + 1]);                             \
+            vdst[i + 2] = vec_op(vsrc0[i + 2], vsrc1[i + 2]);                             \
+            vdst[i + 3] = vec_op(vsrc0[i + 3], vsrc1[i + 3]);                             \
+        }                                                                                 \
+        if (i + 2u <= nvec) {                                                             \
+            vdst[i + 0] = vec_op(vsrc0[i + 0], vsrc1[i + 0]);                             \
+            vdst[i + 1] = vec_op(vsrc0[i + 1], vsrc1[i + 1]);                             \
+            i += 2u;                                                                      \
+        }                                                                                 \
+        if (i < nvec) {                                                                   \
             vdst[i] = vec_op(vsrc0[i], vsrc1[i]);                                         \
+            i += 1u;                                                                      \
         }                                                                                 \
         if (nloe) {                                                                       \
             HVX_Vector v = vec_op(vsrc0[i], vsrc1[i]);                                    \
@@ -152,10 +168,28 @@ static inline void hvx_mul_mul_f32_aa(uint8_t * restrict dst, const uint8_t * re
 
     uint32_t i = 0;
 
-    _Pragma("unroll(4)")
-    for (; i < nvec; i++) {
-        HVX_Vector v1 = HVX_OP_MUL_F32(vsrc0[i], vsrc1[i]);
-        vdst[i] = HVX_OP_MUL(v1, vsrc2[i]);
+    _Pragma("clang loop unroll(disable)")
+    for (; i + 4u <= nvec; i += 4u) {
+        HVX_Vector v0 = HVX_OP_MUL_F32(vsrc0[i + 0], vsrc1[i + 0]);
+        HVX_Vector v1 = HVX_OP_MUL_F32(vsrc0[i + 1], vsrc1[i + 1]);
+        HVX_Vector v2 = HVX_OP_MUL_F32(vsrc0[i + 2], vsrc1[i + 2]);
+        HVX_Vector v3 = HVX_OP_MUL_F32(vsrc0[i + 3], vsrc1[i + 3]);
+        vdst[i + 0] = HVX_OP_MUL_F32(v0, vsrc2[i + 0]);
+        vdst[i + 1] = HVX_OP_MUL_F32(v1, vsrc2[i + 1]);
+        vdst[i + 2] = HVX_OP_MUL_F32(v2, vsrc2[i + 2]);
+        vdst[i + 3] = HVX_OP_MUL_F32(v3, vsrc2[i + 3]);
+    }
+    if (i + 2u <= nvec) {
+        HVX_Vector v0 = HVX_OP_MUL_F32(vsrc0[i + 0], vsrc1[i + 0]);
+        HVX_Vector v1 = HVX_OP_MUL_F32(vsrc0[i + 1], vsrc1[i + 1]);
+        vdst[i + 0] = HVX_OP_MUL_F32(v0, vsrc2[i + 0]);
+        vdst[i + 1] = HVX_OP_MUL_F32(v1, vsrc2[i + 1]);
+        i += 2u;
+    }
+    if (i < nvec) {
+        HVX_Vector v0 = HVX_OP_MUL_F32(vsrc0[i], vsrc1[i]);
+        vdst[i] = HVX_OP_MUL_F32(v0, vsrc2[i]);
+        i += 1u;
     }
 
     if (nloe) {
@@ -183,10 +217,28 @@ static inline void hvx_mul_mul_f16_aa(uint8_t * restrict dst, const uint8_t * re
 
     uint32_t i = 0;
 
-    _Pragma("unroll(4)")
-    for (; i < nvec; i++) {
-        HVX_Vector v1 = HVX_OP_MUL_F16(vsrc0[i], vsrc1[i]);
-        vdst[i] = HVX_OP_MUL_F16(v1, vsrc2[i]);
+    _Pragma("clang loop unroll(disable)")
+    for (; i + 4u <= nvec; i += 4u) {
+        HVX_Vector v0 = HVX_OP_MUL_F16(vsrc0[i + 0], vsrc1[i + 0]);
+        HVX_Vector v1 = HVX_OP_MUL_F16(vsrc0[i + 1], vsrc1[i + 1]);
+        HVX_Vector v2 = HVX_OP_MUL_F16(vsrc0[i + 2], vsrc1[i + 2]);
+        HVX_Vector v3 = HVX_OP_MUL_F16(vsrc0[i + 3], vsrc1[i + 3]);
+        vdst[i + 0] = HVX_OP_MUL_F16(v0, vsrc2[i + 0]);
+        vdst[i + 1] = HVX_OP_MUL_F16(v1, vsrc2[i + 1]);
+        vdst[i + 2] = HVX_OP_MUL_F16(v2, vsrc2[i + 2]);
+        vdst[i + 3] = HVX_OP_MUL_F16(v3, vsrc2[i + 3]);
+    }
+    if (i + 2u <= nvec) {
+        HVX_Vector v0 = HVX_OP_MUL_F16(vsrc0[i + 0], vsrc1[i + 0]);
+        HVX_Vector v1 = HVX_OP_MUL_F16(vsrc0[i + 1], vsrc1[i + 1]);
+        vdst[i + 0] = HVX_OP_MUL_F16(v0, vsrc2[i + 0]);
+        vdst[i + 1] = HVX_OP_MUL_F16(v1, vsrc2[i + 1]);
+        i += 2u;
+    }
+    if (i < nvec) {
+        HVX_Vector v0 = HVX_OP_MUL_F16(vsrc0[i], vsrc1[i]);
+        vdst[i] = HVX_OP_MUL_F16(v0, vsrc2[i]);
+        i += 1u;
     }
 
     if (nloe) {
@@ -209,10 +261,32 @@ static inline void hvx_mul_mul_f16_aa(uint8_t * restrict dst, const uint8_t * re
                                                                                         \
         uint32_t i = 0;                                                                 \
                                                                                         \
-        _Pragma("unroll(4)")                                                            \
-        for (; i < nvec; i++) {                                                         \
-            HVX_Vector v = vsrc[i];                                                     \
-            vdst[i] = scalar_op_macro(v);                                               \
+        /* Explicit 4x unroll + loop-free 0..3 remainder avoids a Hexagon Clang-21 */   \
+        /* MachinePipeliner + -enable-xqf-gen=true bug on v79/v81/v85 where the    */   \
+        /* pipelined remainder loop at nvec % 4 == 1 enters its merge block with   */   \
+        /* raw QF32/QF16 bits and reinterprets them as IEEE SF/HF.                 */   \
+        _Pragma("clang loop unroll(disable)")                                           \
+        for (; i + 4u <= nvec; i += 4u) {                                               \
+            HVX_Vector v0 = vsrc[i + 0];                                                \
+            HVX_Vector v1 = vsrc[i + 1];                                                \
+            HVX_Vector v2 = vsrc[i + 2];                                                \
+            HVX_Vector v3 = vsrc[i + 3];                                                \
+            vdst[i + 0] = scalar_op_macro(v0);                                          \
+            vdst[i + 1] = scalar_op_macro(v1);                                          \
+            vdst[i + 2] = scalar_op_macro(v2);                                          \
+            vdst[i + 3] = scalar_op_macro(v3);                                          \
+        }                                                                               \
+        if (i + 2u <= nvec) {                                                           \
+            HVX_Vector v0 = vsrc[i + 0];                                                \
+            HVX_Vector v1 = vsrc[i + 1];                                                \
+            vdst[i + 0] = scalar_op_macro(v0);                                          \
+            vdst[i + 1] = scalar_op_macro(v1);                                          \
+            i += 2u;                                                                    \
+        }                                                                               \
+        if (i < nvec) {                                                                 \
+            HVX_Vector v0 = vsrc[i];                                                    \
+            vdst[i] = scalar_op_macro(v0);                                              \
+            i += 1u;                                                                    \
         }                                                                               \
         if (nloe) {                                                                     \
             HVX_Vector v = vsrc[i];                                                     \
@@ -821,9 +895,28 @@ static inline void hvx_ceil_f16_aa(uint8_t * restrict dst, const uint8_t * restr
                                                                            \
         uint32_t i = 0;                                                    \
                                                                            \
-        _Pragma("unroll(4)")                                               \
-        for (; i < nvec; i++) {                                            \
-            vdst[i] = HVX_OP_MUL_F32(vsrc[i], vsrc[i]);                    \
+        _Pragma("clang loop unroll(disable)")                              \
+        for (; i + 4u <= nvec; i += 4u) {                                  \
+            HVX_Vector v0 = vsrc[i + 0];                                   \
+            HVX_Vector v1 = vsrc[i + 1];                                   \
+            HVX_Vector v2 = vsrc[i + 2];                                   \
+            HVX_Vector v3 = vsrc[i + 3];                                   \
+            vdst[i + 0] = HVX_OP_MUL_F32(v0, v0);                          \
+            vdst[i + 1] = HVX_OP_MUL_F32(v1, v1);                          \
+            vdst[i + 2] = HVX_OP_MUL_F32(v2, v2);                          \
+            vdst[i + 3] = HVX_OP_MUL_F32(v3, v3);                          \
+        }                                                                  \
+        if (i + 2u <= nvec) {                                              \
+            HVX_Vector v0 = vsrc[i + 0];                                   \
+            HVX_Vector v1 = vsrc[i + 1];                                   \
+            vdst[i + 0] = HVX_OP_MUL_F32(v0, v0);                          \
+            vdst[i + 1] = HVX_OP_MUL_F32(v1, v1);                          \
+            i += 2u;                                                       \
+        }                                                                  \
+        if (i < nvec) {                                                    \
+            HVX_Vector v0 = vsrc[i];                                       \
+            vdst[i] = HVX_OP_MUL_F32(v0, v0);                              \
+            i += 1u;                                                       \
         }                                                                  \
         if (nloe) {                                                        \
             HVX_Vector v = HVX_OP_MUL_F32(vsrc[i], vsrc[i]);               \
@@ -879,9 +972,28 @@ static inline void hvx_sqr_f32(uint8_t * restrict dst, const uint8_t * restrict 
                                                                            \
         uint32_t i = 0;                                                    \
                                                                            \
-        _Pragma("unroll(4)")                                               \
-        for (; i < nvec; i++) {                                            \
-            vdst[i] = HVX_OP_MUL_F16(vsrc[i], vsrc[i]);                    \
+        _Pragma("clang loop unroll(disable)")                              \
+        for (; i + 4u <= nvec; i += 4u) {                                  \
+            HVX_Vector v0 = vsrc[i + 0];                                   \
+            HVX_Vector v1 = vsrc[i + 1];                                   \
+            HVX_Vector v2 = vsrc[i + 2];                                   \
+            HVX_Vector v3 = vsrc[i + 3];                                   \
+            vdst[i + 0] = HVX_OP_MUL_F16(v0, v0);                          \
+            vdst[i + 1] = HVX_OP_MUL_F16(v1, v1);                          \
+            vdst[i + 2] = HVX_OP_MUL_F16(v2, v2);                          \
+            vdst[i + 3] = HVX_OP_MUL_F16(v3, v3);                          \
+        }                                                                  \
+        if (i + 2u <= nvec) {                                              \
+            HVX_Vector v0 = vsrc[i + 0];                                   \
+            HVX_Vector v1 = vsrc[i + 1];                                   \
+            vdst[i + 0] = HVX_OP_MUL_F16(v0, v0);                          \
+            vdst[i + 1] = HVX_OP_MUL_F16(v1, v1);                          \
+            i += 2u;                                                       \
+        }                                                                  \
+        if (i < nvec) {                                                    \
+            HVX_Vector v0 = vsrc[i];                                       \
+            vdst[i] = HVX_OP_MUL_F16(v0, v0);                              \
+            i += 1u;                                                       \
         }                                                                  \
         if (nloe) {                                                        \
             HVX_Vector v = HVX_OP_MUL_F16(vsrc[i], vsrc[i]);               \
