@@ -1,5 +1,7 @@
 # Inkling-2-Mini (`inkling2_loop`) + Qualcomm Hexagon NPU 适配交接文档（Agent Handoff）
 
+> **后续接手请先读 [Inkling Lab 0.8 接手指南](HANDOFF_INKLING_LAB.md)。** 本文保留早期移植记录。宿主机和 SDK 编译已完成，当前待查的是 SM8750 上第 2 层的广播减法。
+
 > **目标**：在 [`IPADS-SAI/Mobiinfer-Android`](https://github.com/IPADS-SAI/Mobiinfer-Android)（基线 `v0.5.12`，commit `5b8b26a`）中完整支持 **Thinking Machines Lab `Inkling-2-Mini`**（26.4B 总参 / 3.4B 单次激活 / 5.4B 有效激活，24 物理层 → 48 循环逻辑层 `inkling2_loop`，128 专家 top-8，`hidden=2304`，`ffn_exp=1152`，SWA=1024 + Global 混合注意力，索引相对位置偏置，动态短卷积，AttnRes 块混合，官方 `DSpark`/`DFlash2` 投机解码），并打通 **12 GB RAM 骁龙手机上的 Q4（`IQ4_NL`/`Q4_0`）外部 MoE 弹性 Slab 流式 + Hexagon NPU HMX 加速推理**。
 >
 > **当前进度**：已完成约 **85%–90%** 的核心代码移植与 Hexagon 宿主机测试编写；因前两轮并行 Subagent 触发额度上限，在最后的宿主编译联调、端到端测试修复以及真机 Hexagon SDK 编译验证前暂停。当前所有未提交成果已整理推送至本分支 **`feat/inkling2-loop-npu`**。
