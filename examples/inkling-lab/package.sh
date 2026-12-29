@@ -23,7 +23,7 @@ if ! [ -e out/test.p12 ]; then
     keytool -genkeypair -storetype PKCS12 -keystore out/test.p12 -alias inkling-test -keyalg RSA -keysize 3072 -validity 3650 \
         -storepass android -keypass android -dname 'CN=Inkling Lab Local Test, O=Local Test Only'
 fi
-apk=Inkling-Lab-v0.8.apk
+apk=Inkling-Lab-v0.9.apk
 java -jar "$SDK/apksigner.jar" sign --ks out/test.p12 --ks-pass pass:android --v4-signing-enabled false --out "$apk" out/aligned.apk
 java -jar "$SDK/apksigner.jar" verify --verbose --print-certs "$apk"
 "$SDK/zipalign" -c -P 16 4 "$apk"

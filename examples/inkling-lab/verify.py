@@ -17,7 +17,7 @@ for p in arm64+[abi/n for n in ['libc.so','libm.so','libdl.so','liblog.so','libz
         elif p.name in app and bits[4]!='WEAK': needs.add(sym)
 print('ARM64 required symbols',len(needs),'unresolved',sorted(needs-symbols)[:20])
 assert not needs-symbols
-with zipfile.ZipFile('Inkling-Lab-v0.8.apk') as z:
+with zipfile.ZipFile('Inkling-Lab-v0.9.apk') as z:
     assert z.testzip() is None
     for p in Path('out/lib').rglob('*.so'):
         assert z.read(str(p.relative_to('out')))==p.read_bytes()

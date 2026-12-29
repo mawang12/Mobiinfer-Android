@@ -114,7 +114,7 @@ public final class Main extends Activity {
         device=Build.MANUFACTURER+" "+Build.MODEL+" · "+Build.SOC_MODEL;
         LinearLayout head=add(body,stack(true),0);
         add(head,label("Inkling Lab",26,INK,true),0);
-        chip=label("ARM64   /   v0.8",12,MINT,true);
+        chip=label("ARM64   /   v0.9",12,MINT,true);
         chip.setBackground(bg(0xFF193738,9));chip.setPadding(dp(11),dp(7),dp(11),dp(7));
         head.addView(chip);
         text(body,device,14,INK,10);
@@ -178,7 +178,7 @@ public final class Main extends Activity {
         add(llm,prompt,4);
         add(llm,control(button("运行推理",MINT,v->start(false,selected(backend)==0,0))),12);
         text(llm,"上下文 1024  ·  4 线程  ·  每次均重新加载",12,MUTED,10);
-        text(body,"MobiInfer  /  42146f40 + 本地修复   ·   全程离线",12,MUTED,18).setGravity(Gravity.CENTER);
+        text(body,"MobiInfer  /  feat/inkling2-loop-npu + XQF 修复   ·   全程离线",12,MUTED,18).setGravity(Gravity.CENTER);
     }
     private void explain(){
         new AlertDialog.Builder(this).setTitle("外置专家 · 实验模式")
@@ -246,7 +246,7 @@ public final class Main extends Activity {
         report="";result.setVisibility(View.GONE);result.setText("");logPane.setVisibility(View.VISIBLE);
         refresh();
         started=SystemClock.elapsedRealtime();
-        append("Inkling Lab 0.8 · 42146f40 + local\n"+device+"\n"+memory.getText()+"\n"+
+        append("Inkling Lab 0.9 · feat/inkling2-loop-npu + xqf-fix\n"+device+"\n"+memory.getText()+"\n"+
              (htp?"HTP0":"CPU")+" · "+(mode==8?"第 2 层 · 非有限值和偏置检查":mode==4?"专家矩阵与注意力边界":mode==3?"48 层循环 · 128 专家 / top-8":mode==2?"外置专家对照 · DSP 记录":mode==1?"Inkling2 混合自检":test?"自检":name)+"\n");
         launch(args,Engine.class);
     }
