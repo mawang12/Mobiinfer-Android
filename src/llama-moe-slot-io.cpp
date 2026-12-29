@@ -102,8 +102,6 @@ std::unordered_map<int32_t, evict_override> evict_layers_from_cfg(const llama_mo
     return out;
 }
 
-std::atomic<bool> g_o_direct_ok{false};
-
 namespace {
 
 // Zero-copy direct-to-target O_DIRECT auto-probe state:
@@ -346,33 +344,38 @@ long pressure_read_avail_kb() {
 
 thread_local moe_handoff_thread_context handoff_thread = {nullptr, {0, 0, -1, 0, "other"}, -1, -1};
 
-bool probe_o_direct(const std::string & path) {
+size_t probe_o_direct_alignment(const std::string & path) {
 #ifdef O_DIRECT
     const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
     if (fd < 0) {
         moe_log("O_DIRECT: off（open %s 失败: %s）", path.c_str(), std::strerror(errno));
-        return false;
+        return 0;
     }
     void * buf = nullptr;
     if (posix_memalign(&buf, 4096, 4096) != 0) {
         close(fd);
-        return false;
+        return 0;
     }
     const ssize_t n = pread(fd, buf, 4096, 0);
     const int saved = errno;
+    // A 4 KiB read alone cannot distinguish sector-aligned filesystems from
+    // devices requiring 4 KiB offsets and lengths (e.g. half-page MoE strides).
+    using namespace llama_moe::merge_read_hardening;
+    const bool sector_ok = n == 4096 && pread(fd, buf, k_o_direct_align, k_o_direct_align) == (ssize_t) k_o_direct_align;
     free(buf);
     close(fd);
     if (n != 4096) {
         moe_log("O_DIRECT: off（4 KiB 对齐探测 rc=%zd errno=%s）",
                 n, n < 0 ? std::strerror(saved) : "short");
-        return false;
+        return 0;
     }
-    moe_log("O_DIRECT: on（对齐探测通过；读进 4 KiB 对齐 scratch 再 memcpy 到 slot）");
-    return true;
+    const size_t alignment = sector_ok ? k_o_direct_align : k_o_direct_page_align;
+    moe_log("O_DIRECT: on（文件偏移和长度对齐 %zu B）", alignment);
+    return alignment;
 #else
     GGML_UNUSED(path);
     moe_log("O_DIRECT: off（平台没有 O_DIRECT）");
-    return false;
+    return 0;
 #endif
 }
 
@@ -1732,9 +1735,9 @@ void llama_moe_slot_runtime::impl::readv_span_direct(int fd, size_t offset, stru
         io_calls_all.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    // offset/总长度不是 512B 倍数时不能进 O_DIRECT。只调用缓冲实现，
+    // offset/总长度不满足探测到的对齐时不能进 O_DIRECT。只调用缓冲实现，
     // **不得**回到 readv_span()（那里会再次派发到本函数 -> 互递归）。
-    if (llama_moe::merge_read_hardening::span_needs_buffered_fallback(true, offset, total)) {
+    if (llama_moe::merge_read_hardening::span_needs_buffered_fallback(true, offset, total, direct_alignment)) {
         if (out) ++out->direct_fallback;
         if (env.q4_io_timing) {
             io_direct.direct_fallback.fetch_add(1, std::memory_order_relaxed);

@@ -9,6 +9,7 @@
 
 // TODO: replace with #include "llama-ext.h" in the future
 #include "../src/llama-arch.h"
+#include "../src/llama-ext.h"
 #include "../src/llama-model-saver.h"
 
 #include <cinttypes>
@@ -16,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -131,6 +133,15 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
     if (arch == LLM_ARCH_DFLASH) {
         ms.add_kv(LLM_KV_TARGET_LAYERS, std::vector<int32_t>{0, 1});
         ms.add_kv(LLM_KV_DFLASH_BLOCK_SIZE, uint32_t(8));
+    } else if (arch == LLM_ARCH_DSPINE) {
+        // Zero-bridge, zero-tail draft with five auxiliary taps and two QSA layers.
+        ms.add_kv(LLM_KV_TARGET_LAYERS, std::vector<int32_t>{0, 1, 2, 3, 4});
+        ms.add_kv(LLM_KV_DSPINE_QSA_TARGET_LAYERS, std::vector<int32_t>{0, 1});
+        ms.add_kv(LLM_KV_DFLASH_BLOCK_SIZE, uint32_t(8));
+        ms.add_kv(LLM_KV_DFLASH_CONV_KERNEL_SIZE, uint32_t(2));
+        ms.add_kv(LLM_KV_DFLASH_CONV_GROUP_SIZE, uint32_t(16));
+        ms.add_kv(LLM_KV_DSPINE_AUX_FUSION_RANK, uint32_t(32));
+        ms.add_kv(LLM_KV_DSPINE_CTX_SLOT_RANK, uint32_t(32));
     }
 
     if (arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE) {
@@ -237,6 +248,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
         ms.add_kv(LLM_KV_EXPERT_GATING_FUNC,         uint32_t(2)); // sigmoid
         ms.add_kv(LLM_KV_EXPERT_GROUP_SCALE,         1.0f);
         ms.add_kv(LLM_KV_EXPERTS_PER_GROUP,          uint32_t(1));
+        if (arch == LLM_ARCH_MINICPM5_MOE) {
+            ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE, 1.0f);
+            ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,  true);
+        }
     }
 
     ms.add_kv(LLM_KV_POSNET_EMBEDDING_LENGTH,   n_embd);
@@ -340,9 +355,9 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
     return std::make_pair(std::move(model), std::move(lctx));
 }
 
-// Keep the target alive while DFlash borrows its embeddings and output projection.
+// Keep the target alive while the draft borrows its embeddings and output projection.
 static std::pair<llama_model_ptr, llama_context_ptr> get_draft_target(llm_arch arch, size_t seed) {
-    if (arch != LLM_ARCH_DFLASH) {
+    if (arch != LLM_ARCH_DFLASH && arch != LLM_ARCH_DSPINE) {
         return {};
     }
     auto gguf = get_gguf_ctx(LLM_ARCH_QWEN3, false);
@@ -352,6 +367,22 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_draft_target(llm_arch a
 static std::vector<float> get_logits(
         llama_model * model, llama_context * lctx, const std::vector<llama_token> & tokens, bool encode = false) {
     const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    if (llama_model_is_dspine(model)) {
+        // DSpine uses its own entry point. Start with an empty external KV prefix.
+        llama_dspine_step_input input = {};
+        input.anc_tok       = tokens.front();
+        input.use_ext_clsm  = true;
+        input.capture_debug = true;
+        const int32_t count = llama_model_dspine_num_proposals(model);
+        std::vector<llama_token> proposals(count);
+        if (llama_dspine_draft_step(lctx, &input, proposals.data(), count) != count) {
+            throw std::runtime_error("DSpine draft step failed");
+        }
+        size_t size = 0;
+        const float * logits = llama_dspine_get_debug_p1_logits(lctx, &size);
+        GGML_ASSERT(logits && size == (size_t) count * n_vocab);
+        return {logits, logits + size};
+    }
     const uint32_t n_ctx    = llama_n_ctx(lctx);
     const uint32_t n_tokens = tokens.size();
     llama_batch batch = llama_batch_init(n_ctx, 0, 1);
@@ -394,6 +425,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_QWEN35MOE:
         case LLM_ARCH_QWEN4EXP:
         case LLM_ARCH_PHIMOE:
+        case LLM_ARCH_MINICPM5_MOE:
         case LLM_ARCH_DBRX:
         case LLM_ARCH_OLMOE:
         case LLM_ARCH_ARCTIC:
@@ -663,7 +695,8 @@ static int test_backends(const llm_arch target_arch, const size_t seed, const gg
                         }
                     }
 
-                    FILE * file = tmpfile(); // Can be null on Windows without administrator privileges.
+                    // Release the temporary GGUF after each device, including on exceptions.
+                    std::unique_ptr<FILE, int (*)(FILE *)> file(tmpfile(), std::fclose);
                     // FIXME: when adding a tensor to a gguf_context a copy is made, this changes the pointer which the meta backend
                     //     in turn uses to map the tensors to their simple equivalents - this is fundamentally incompatible
                     if (file != nullptr && llama_model_saver_supports_arch(arch) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
@@ -671,10 +704,10 @@ static int test_backends(const llm_arch target_arch, const size_t seed, const gg
                         llama_model_saver ms = llama_model_saver(model_and_ctx_dev.first.get());
                         ms.add_kv_from_model();
                         ms.add_tensors_from_model();
-                        ms.save(file);
-                        rewind(file);
+                        ms.save(file.get());
+                        rewind(file.get());
 
-                        auto model_and_ctx_roundtrip = get_model_and_ctx(nullptr, file, seed, dc.devs,
+                        auto model_and_ctx_roundtrip = get_model_and_ctx(nullptr, file.get(), seed, dc.devs,
                                 dc.split_mode, encode, target.second.get());
                         const std::vector<float> logits_roundtrip = get_logits(
                             model_and_ctx_roundtrip.first.get(), model_and_ctx_roundtrip.second.get(), tokens, encode);
@@ -752,6 +785,7 @@ int main(int argc, char ** argv) {
         }
         return test_backends(arch, seed, log_level);
     } catch (const std::exception & err) {
+        common_log_flush(common_log_main());
         fprintf(stderr, "encountered runtime error: %s\n", err.what());
         return -1;
     }

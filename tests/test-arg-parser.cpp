@@ -1,8 +1,10 @@
 #include "arg.h"
 #include "common.h"
 #include "download.h"
+#include <cpp-httplib/httplib.h>
 
 #include <string>
+#include <thread>
 #include <vector>
 #include <sstream>
 #include <unordered_set>
@@ -222,8 +224,18 @@ int main(void) {
 #endif // _WIN32
 
     printf("test-arg-parser: test download functions\n\n");
-    const char * GOOD_URL = "http://ggml.ai/";
-    const char * BAD_URL  = "http://ggml.ai/404";
+    // Exercise HTTP without depending on external DNS, proxies or changes to ggml.ai.
+    httplib::Server server;
+    server.new_task_queue = [] { return new httplib::ThreadPool(2); };
+    server.Get("/", [](const httplib::Request &, httplib::Response & res) {
+        res.set_content("llama.cpp", "text/plain");
+    });
+    const int port = server.bind_to_any_port("127.0.0.1");
+    assert(port > 0);
+    std::thread listener([&server] { server.listen_after_bind(); });
+    server.wait_until_ready();
+    const std::string GOOD_URL = "http://127.0.0.1:" + std::to_string(port) + "/";
+    const std::string BAD_URL  = GOOD_URL + "404";
 
     {
         printf("test-arg-parser: test good URL\n\n");
@@ -252,5 +264,7 @@ int main(void) {
         }
     }
 
+    server.stop();
+    listener.join();
     printf("test-arg-parser: all tests OK\n\n");
 }

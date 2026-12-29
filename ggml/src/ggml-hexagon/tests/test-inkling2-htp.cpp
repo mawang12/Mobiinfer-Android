@@ -224,6 +224,24 @@ static void test_flash_attn_indexed_bias() {
         CHECK(ok, tc.name);
         if (!ok) continue;
 
+        // Reuse a descriptor so stale indices from a biased op cannot survive the next op.
+        htp_op_desc desc {};
+        std::vector<const ggml_tensor *> tensors;
+        auto add_tensor = [&](const ggml_tensor * t) {
+            tensors.push_back(t);
+            return tensors.size() - 1;
+        };
+        node.pack_desc(desc, add_tensor);
+        CHECK(desc.opcode == HTP_OP_FLASH_ATTN_EXT, tc.name);
+        CHECK(desc.src[4] == (sinks ? 4 : UINT16_MAX), "optional sinks slot");
+        CHECK(desc.src[5] == UINT16_MAX, "no row list");
+        CHECK(desc.src[6] < tensors.size() && tensors[desc.src[6]] == bias, "wire bias table");
+        CHECK(desc.src[7] < tensors.size() && tensors[desc.src[7]] == bidxs, "wire bias indices");
+        CHECK(desc.dst[0] < tensors.size() && tensors[desc.dst[0]] == fa, "wire output");
+        CHECK(std::memcmp(desc.kernel_params, node.kernel_params, sizeof(desc.kernel_params)) == 0, "wire FA parameters");
+        base_node.pack_desc(desc, add_tensor);
+        CHECK(desc.src[6] == UINT16_MAX && desc.src[7] == UINT16_MAX, "clear unused slots");
+
         const auto * kp      = node.kparams<htp_fa_kernel_params>();
         const auto * base_kp = base_node.kparams<htp_fa_kernel_params>();
         CHECK(kp->kernel_type == tc.expected_kernel, tc.name);
@@ -270,6 +288,11 @@ static void test_flash_attn_indexed_bias() {
         CHECK(ggml_flash_attn_ext_has_bias(fa_dense) && !ggml_flash_attn_ext_bias_is_indexed(fa_dense), "dense bias detected");
         htp_opnode n_dense(HTP_OP_FLASH_ATTN_EXT, fa_dense);
         CHECK(!htp_kparams_solve(&sess, n_dense), "dense non-indexed bias rejected");
+
+        ggml_tensor * fa_orphan = ggml_flash_attn_ext(g.ctx, q, k, v, mask, 1.0f, 0.0f, 0.0f);
+        fa_orphan->src[7] = ggml_new_tensor_2d(g.ctx, GGML_TYPE_I32, 1024, 7);
+        htp_opnode n_orphan(HTP_OP_FLASH_ATTN_EXT, fa_orphan);
+        CHECK(!htp_kparams_solve(&sess, n_orphan), "bias indices without table rejected");
 
         // 2. n_bins > 32768 rejected
         ggml_tensor * fa_bigbins = ggml_flash_attn_ext(g.ctx, q, k, v, mask, 1.0f / std::sqrt((float) DK), 0.0f, 0.0f);

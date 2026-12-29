@@ -173,8 +173,8 @@ llama_moe_slot_runtime::impl::impl(const llama_model & model) :
             probe_path = !st.dec_pack_path.empty() ? st.dec_pack_path : st.pack_path;
             if (!probe_path.empty()) break;
         }
-        if (!probe_path.empty() && probe_o_direct(probe_path)) {
-            g_o_direct_ok.store(true, std::memory_order_relaxed);
+        if (!probe_path.empty()) {
+            direct_alignment = probe_o_direct_alignment(probe_path);
         }
     }
 

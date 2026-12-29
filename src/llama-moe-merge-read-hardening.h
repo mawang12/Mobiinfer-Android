@@ -48,11 +48,12 @@ static const size_t k_o_direct_page_align = 4096;
 ///
 /// total == 0 时没有任何字节要读，返回 false（调用方应先处理空读，避免
 /// `0 % 512 == 0` 被误读成“对齐”）。
-inline bool span_needs_buffered_fallback(bool o_direct, size_t offset, size_t total) {
+inline bool span_needs_buffered_fallback(bool o_direct, size_t offset, size_t total,
+                                         size_t alignment = k_o_direct_align) {
     if (!o_direct || total == 0) {
         return false;
     }
-    return (offset % k_o_direct_align) != 0 || (total % k_o_direct_align) != 0;
+    return alignment == 0 || offset % alignment != 0 || total % alignment != 0;
 }
 
 /// 缓冲 preadv：把一个连续文件区间读进若干个不相交 iovec，部分读时推进 iovec。

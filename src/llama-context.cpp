@@ -508,6 +508,23 @@ llama_context::llama_context(
 
         LLAMA_LOG_DEBUG("%s: backend_ptrs.size() = %zu\n", __func__, backend_ptrs.size());
 
+        // Inkling writes KV indices and masks directly into host memory before
+        // the first backend tensor_set. An async device can read these buffers
+        // in place, even across prompt microbatches with no logits to retrieve.
+        // Finish the graph before those inputs can be populated again.
+        if ((model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) &&
+                ggml_backend_buft_is_host(backend_buft.back())) {
+            sync_inkling_inputs = std::any_of(backend_ptrs.begin(), backend_ptrs.end(), [&](ggml_backend_t backend) {
+                ggml_backend_dev_props props{};
+                ggml_backend_dev_get_props(ggml_backend_get_device(backend), &props);
+                return props.caps.async && ggml_backend_supports_buft(backend, backend_buft.back());
+            });
+            if (sync_inkling_inputs) {
+                LLAMA_LOG_INFO("%s: Inkling shared input synchronization enabled (%s)\n",
+                        __func__, ggml_backend_buft_name(backend_buft.back()));
+            }
+        }
+
         // TODO: move these checks to ggml_backend_sched
         // enabling pipeline parallelism in the scheduler increases memory usage, so it is only done when necessary
         bool pipeline_parallel =
@@ -3011,7 +3028,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const bool moe_stage2_step = step && moe_slots->begin_graph_step(step->epoch, (int) ubatch.n_tokens);
     step_unwind.stage2 = moe_stage2_step;
     auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
-    bool drained = status != GGML_STATUS_SUCCESS;
+    bool drained = sync_inkling_inputs || status != GGML_STATUS_SUCCESS;
     if (moe_stage2_step && !drained) {
         ggml_backend_sched_synchronize(sched.get());
         drained = true;
@@ -5378,13 +5395,15 @@ ggml_status llama_context::graph_compute(
         set_n_threads_fn.second(set_n_threads_fn.first, n_threads);
     }
 
-    auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+    auto status = sync_inkling_inputs
+        ? ggml_backend_sched_graph_compute(sched.get(), gf)
+        : ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         if (moe_slots) {
             ggml_backend_sched_synchronize(sched.get());
             moe_slots->discard_deferred();
         }
-        LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
+        LLAMA_LOG_ERROR("%s: scheduler graph compute failed with error %d\n", __func__, status);
     }
 
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));
@@ -8288,15 +8307,8 @@ void llama_dflash_set_fused_inject(struct llama_context * ctx, bool enable) {
     }
 }
 
-void llama_dspark_set_rnn_state(
-        struct llama_context * ctx_dft,
-        const float          * data,
-        int32_t                n_embd,
-        int32_t                n_rows) {
-    if (!ctx_dft) {
-        return;
-    }
-    auto & st = ctx_dft->dspark_rnn_state;
+void llama_context::set_dspark_rnn_state(const float * data, int32_t n_embd, int32_t n_rows) {
+    auto & st = dspark_rnn_state;
     if (!data || n_embd <= 0 || n_rows <= 0) {
         st.active = false;
         st.n_embd = 0;
@@ -8310,14 +8322,18 @@ void llama_dspark_set_rnn_state(
     st.data.assign(data, data + (size_t) n_embd * (size_t) n_rows);
 }
 
-void llama_dspark_clear_rnn_state(struct llama_context * ctx_dft) {
-    if (!ctx_dft) {
-        return;
+void llama_dspark_set_rnn_state(
+        struct llama_context * ctx_dft,
+        const float          * data,
+        int32_t                n_embd,
+        int32_t                n_rows) {
+    if (ctx_dft) {
+        ctx_dft->set_dspark_rnn_state(data, n_embd, n_rows);
     }
-    auto & st = ctx_dft->dspark_rnn_state;
-    st.active = false;
-    st.n_embd = 0;
-    st.n_rows = 0;
+}
+
+void llama_dspark_clear_rnn_state(struct llama_context * ctx_dft) {
+    llama_dspark_set_rnn_state(ctx_dft, nullptr, 0, 0);
 }
 
 bool llama_model_dflash_has_markov_context(const struct llama_model * model) {

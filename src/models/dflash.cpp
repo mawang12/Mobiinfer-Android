@@ -1553,7 +1553,7 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
     if (hparams.dspark_f_rnn && params.dspark_rnn_active && params.ctx != nullptr &&
             params.dspark_rnn_n_rows == (int32_t) n_tokens) {
         auto inp_rnn = std::make_unique<llm_graph_input_dspark_rnn>(
-                &params.ctx->dspark_rnn_state, (int32_t) n_embd, (int32_t) n_tokens);
+                &params.ctx->dspark_rnn(), (int32_t) n_embd, (int32_t) n_tokens);
         inp_rnn->rnn_state = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
         ggml_set_input(inp_rnn->rnn_state);
         rnn_state = inp_rnn->rnn_state;

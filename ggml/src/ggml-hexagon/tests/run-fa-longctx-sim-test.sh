@@ -4,7 +4,8 @@
 #   1. Unified mask scan + mid-run early bailout + block_all_zero[] nomask softmax
 #   2. DK=DV=128 aligned Q8_0 K/V interleave fast path (bit-exact + cycles)
 #   3. Uncapped sparse runs/chunk (512) with bounded DMA sliding window (<= dma_cap - 8)
-# Usage: ./run-fa-longctx-sim-test.sh [v79 v81 v85]   (default: v81)
+# Usage: ./run-fa-longctx-sim-test.sh [v73 v75 v79 v81 v85]   (default: v81)
+# FA_SIM_MODE=indexed runs just the Inkling indexed-bias parity checks.
 set -euo pipefail
 
 MODE="${FA_SIM_MODE:-both}"
@@ -179,7 +180,7 @@ static inline void dma_cache_dm_init(dma_cache_dm * c, uint8_t * b, size_t s, ui
 }
 static inline void dma_cache_dm_push(dma_queue * q, dma_cache_dm * c, uint32_t k, dma_addr_t src,
                                      size_t ds, size_t ss, size_t w, size_t h) {
-    (void)q; (void)c; (void)k; (void)src; (void)ds; (void)ss; (void)w; (void)h;
+    dma_queue_push(q, dma_make_data(c->base + (k % c->sz) * c->slot, src), ds, ss, w, h);
 }
 
 #define HTP_CTX_H
@@ -237,12 +238,8 @@ EOF
 
 for ARCH in $ARCHS; do
     echo "================ Testing HMX FA Long-Context (4K-16K) on $ARCH ================"
-    EXTRA_FLAGS=()
-    if [ "$ARCH" = "v79" ] || [ "$ARCH" = "v81" ] || [ "$ARCH" = "v85" ]; then
-        EXTRA_FLAGS+=(-mhmx)
-    fi
     ELF="$TMP/test-fa-longctx-sim-$ARCH"
-    "$HBIN/hexagon-clang" -mcpu="$ARCH" -m"$ARCH" -mhvx="$ARCH" -mhvx-length=128B "${EXTRA_FLAGS[@]}" \
+    "$HBIN/hexagon-clang" -mcpu="$ARCH" -m"$ARCH" -mhvx="$ARCH" -mhvx-length=128B -mhmx \
         -mllvm -enable-xqf-gen=true -fvectorize -O3 -DNDEBUG \
         -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-parameter -Wno-sign-compare -Wno-undefined-optimized \
         -I "$TMP/stubs" \
@@ -252,6 +249,11 @@ for ARCH in $ARCHS; do
         -I "$GGML_DIR/include" \
         "$HERE/test-fa-longctx-sim.c" -lhexagon -lm \
         -o "$ELF"
+
+    if [ "$MODE" = "indexed" ]; then
+        "$HBIN/hexagon-sim" -m"$ARCH" "$ELF" -- --indexed | tee "$TMP/sim-$ARCH-indexed.out"
+        grep -q "test-fa-longctx-sim (arch=$ARCH, indexed): PASS" "$TMP/sim-$ARCH-indexed.out"
+    fi
 
     if [ "$MODE" = "both" ] || [ "$MODE" = "parity" ]; then
         "$HBIN/hexagon-sim" -m"$ARCH" "$ELF" | tee "$TMP/sim-$ARCH-parity.out"

@@ -2114,6 +2114,7 @@ static ggml_backend_buffer_type_i ggml_backend_hexagon_host_buffer_type_interfac
     /* .get_alloc_size      = */ ggml_backend_hexagon_buffer_type_get_alloc_size,
     /* .get_alloc_size_n    = */ ggml_backend_hexagon_buffer_type_get_alloc_size_n,
     /* .is_host             = */ ggml_backend_hexagon_host_buffer_type_is_host,
+    /* .is_host_addressable = */ ggml_backend_hexagon_buffer_type_is_host_addressable,
 };
 
 ggml_backend_hexagon_device_context::ggml_backend_hexagon_device_context(int dev_id, const ggml_hexagon_device_config & config, ggml_backend_dev_t dev)
@@ -2476,19 +2477,7 @@ struct ggml_hexagon_opbatch {
         const htp_opnode & node = ops[n];
         htp_op_desc & o = h_ops[n];
 
-        memcpy(o.params,        node.params,        sizeof(o.params));
-        memcpy(o.kernel_params, node.kernel_params, sizeof(o.kernel_params));
-        o.opcode = node.opcode;
-
-        const auto & inputs = node.get_inputs();
-        for (unsigned int i = 0; i < HTP_OP_MAX_INPUTS; i++) {
-            o.src[i] = (i < inputs.size() && inputs[i]) ? add_tensor(inputs[i]) : 0xffff;
-        }
-
-        const auto & outputs = node.get_outputs();
-        for (unsigned int i = 0; i < HTP_OP_MAX_OUTPUTS; i++) {
-            o.dst[i] = (i < outputs.size() && outputs[i]) ? add_tensor(outputs[i]) : 0xffff;
-        }
+        node.pack_desc(o, [this](const ggml_tensor * t) { return add_tensor(t); });
     }
 
     // caller must ensure the op fits
@@ -3677,7 +3666,7 @@ bool ggml_hexagon_session::clone_buffer(const ggml_hexagon_shared_buffer * sbuf)
     GGML_ASSERT(sbuf->mapped);
 
     HEX_VERBOSE("ggml-hex: %s clone-buffer: %s base %p size %zu fd %d\n", this->name.c_str(),
-                sbuf->c_name(), sbuf->base(), sbuf->size(), fd);
+                sbuf->c_name(), static_cast<void *>(sbuf->base()), sbuf->size(), fd);
 
     auto clone = std::make_unique<ggml_hexagon_shared_buffer>(this, *sbuf);
     try {

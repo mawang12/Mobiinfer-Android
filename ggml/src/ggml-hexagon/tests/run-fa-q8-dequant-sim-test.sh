@@ -51,7 +51,8 @@ cat > "$TMP/stubs/HAP_perf.h" << 'EOF'
 #pragma once
 EOF
 
-"$HBIN/hexagon-clang" -m"$ARCH" -mhvx -mhvx-length=128B -O3 -DNDEBUG \
+# Match the DSP skels. Tools 21 misdiagnoses the V-tile stores at -O3.
+"$HBIN/hexagon-clang" -m"$ARCH" -mhvx -mhvx-length=128B -O2 -DNDEBUG \
     -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-parameter -Wno-sign-compare \
     -I "$TMP/stubs" \
     -I "$HEX_DIR/htp" \

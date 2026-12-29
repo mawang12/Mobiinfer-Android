@@ -220,7 +220,7 @@ void llama_model_saver::add_kv_from_model() {
         add_kv(LLM_KV_EMBEDDING_LENGTH_OUT,          hparams.n_embd_out_impl);
     }
     add_kv(LLM_KV_BLOCK_COUNT,                       (uint32_t) model->n_layer_phys());
-    if (model->arch == LLM_ARCH_DFLASH) {
+    if (model->arch == LLM_ARCH_DFLASH || model->arch == LLM_ARCH_DSPINE) {
         add_kv(LLM_KV_TARGET_LAYERS,           model->target_layer_ids);
         add_kv(LLM_KV_DFLASH_BLOCK_SIZE,       hparams.dflash_block_size);
         add_kv(LLM_KV_DFLASH_CONV_KERNEL_SIZE, hparams.dflash_conv_kernel_size);
@@ -236,6 +236,32 @@ void llama_model_saver::add_kv_from_model() {
         if (hparams.n_swa > 0) {
             add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, true);
         }
+    }
+    if (model->arch == LLM_ARCH_DSPINE) {
+        if (hparams.dspine_minitail_type == LLAMA_DSPINE_MINITAIL_TYPE_GRU) {
+            add_kv(LLM_KV_DSPINE_MINITAIL_TYPE, "gru");
+            add_kv(LLM_KV_DSPINE_MINITAIL_DIM, hparams.dspine_minitail_dim);
+            add_kv(LLM_KV_DSPINE_MINITAIL_TOP_K, hparams.dspine_minitail_top_k);
+        }
+        add_kv(LLM_KV_DSPINE_QSA_TARGET_LAYERS,        model->dspine.qsa_target_layers);
+        add_kv(LLM_KV_DSPINE_GDN_TARGET_LAYERS,        model->dspine.gdn_target_layers);
+        add_kv(LLM_KV_DSPINE_GDN_MODES,                model->dspine.gdn_modes);
+        add_kv(LLM_KV_DSPINE_BRIDGE_HOPS,              hparams.dspine_bridge_hops);
+        add_kv(LLM_KV_DSPINE_TAIL_STEPS,               hparams.dspine_tail_steps);
+        add_kv(LLM_KV_DSPINE_AUX_FUSION_RANK,          hparams.dspine_aux_fusion_rank);
+        add_kv(LLM_KV_DSPINE_CTX_SLOT_RANK,            hparams.dspine_ctx_slot_rank);
+        add_kv(LLM_KV_DSPINE_QSP_CORE_K,               hparams.dspine_qsp_core_k);
+        add_kv(LLM_KV_DSPINE_QSP_NUM_CLUSTERS,         hparams.dspine_qsp_num_clusters);
+        add_kv(LLM_KV_DSPINE_QSP_CLUSTER_CAP,          hparams.dspine_qsp_cluster_cap);
+        add_kv(LLM_KV_DSPINE_QSP_TOP_CLUSTERS,         hparams.dspine_qsp_top_clusters);
+        add_kv(LLM_KV_DSPINE_QSP_TRANSLATOR_RANK,      hparams.dspine_qsp_translator_rank);
+        add_kv(LLM_KV_DSPINE_QSP_SPINE_DIM,            hparams.dspine_qsp_spine_dim);
+        add_kv(LLM_KV_DSPINE_QSP_NUM_HEADS,            hparams.dspine_qsp_num_heads);
+        add_kv(LLM_KV_DSPINE_TAIL_INTERMEDIATE_SIZE,   hparams.dspine_tail_intermediate_size);
+        add_kv(LLM_KV_DSPINE_TAIL_NUM_HEADS,           hparams.dspine_tail_num_heads);
+        add_kv(LLM_KV_DSPINE_PASS1_TOPK_CAND,          hparams.dspine_pass1_topk_cand);
+        add_kv(LLM_KV_DSPINE_K_SEL,                    hparams.dspine_k_sel);
+        add_kv(LLM_KV_DSPINE_W_LOC,                    hparams.dspine_w_loc);
     }
     if (model->arch == LLM_ARCH_INKLING2 || model->arch == LLM_ARCH_INKLING2_LOOP) {
         const size_t n_phys = (size_t) model->n_layer_phys();
@@ -486,7 +512,7 @@ void llama_model_saver::add_tensors_from_model() {
     // DFlash drafts can borrow embeddings/head from target, and Inkling2-Loop stores
     // loop controller weights in loop_layers outside model->layers; save their own
     // loaded tensors directly from tensors_by_name.
-    if (model->arch == LLM_ARCH_DFLASH || model->arch == LLM_ARCH_INKLING2_LOOP) {
+    if (model->arch == LLM_ARCH_DFLASH || model->arch == LLM_ARCH_DSPINE || model->arch == LLM_ARCH_INKLING2_LOOP) {
         for (const auto & entry : model->tensors_by_name) {
             add_tensor(entry.second);
         }

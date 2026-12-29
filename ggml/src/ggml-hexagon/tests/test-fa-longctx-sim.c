@@ -666,17 +666,21 @@ static float check_fp32_ref_sample(
     return max_err;
 }
 
-static int run_hmx_fa_q8(
+static int run_fa_q8(
         uint8_t * vtcm_base, size_t vtcm_budget, uint32_t n_hvx,
         uint32_t M, uint32_t G, uint32_t n_kv_heads, uint32_t D, uint32_t nek1,
         uint32_t dma_cap_override, float max_bias,
-        float * dst_out, run_stats_t * stats) {
+        float * dst_out, run_stats_t * stats,
+        const struct htp_tensor * table, const struct htp_tensor * indices) {
+    const bool use_hvx = table && M == 1;
+    const size_t bins = table ? table->ne[0] : 0;
+    const size_t es = table ? table->nb[0] : 0;
     const uint32_t n_heads = G * n_kv_heads;
     const float    scale   = 1.0f / sqrtf((float) D);
 
     size_t Br = 0, Bc = 0;
-    int ret = hmx_fa_find_chunk_size(&Br, &Bc, G, D, D, M, nek1, vtcm_budget, n_hvx,
-                                     /*is_q_fp32=*/true, /*has_mask=*/true, /*has_sinks=*/false, n_heads, 1);
+    int ret = hmx_fa_find_chunk_size_ex(&Br, &Bc, G, D, D, M, nek1, vtcm_budget, n_hvx,
+                                     /*is_q_fp32=*/true, /*has_mask=*/true, /*has_sinks=*/false, n_heads, 1, table != NULL, bins, es);
     if (ret != 0) {
         return -1;
     }
@@ -706,8 +710,26 @@ static int run_hmx_fa_q8(
     kp.broadcast_rk3        = init_fastdiv_values(1);
     kp.broadcast_rv2        = init_fastdiv_values(n_kv_heads);
     kp.broadcast_rv3        = init_fastdiv_values(1);
-    kp.vtcm_size            = (uint32_t) hmx_fa_compute_vtcm_usage(
-        G, D, D, Br, Bc, kp.n_hvx, kp.u.hmx.pipeline != 0, true, true, false, n_heads);
+    kp.vtcm_size = (uint32_t) hmx_fa_compute_vtcm_usage_ex(
+        G, D, D, Br, Bc, kp.n_hvx, kp.u.hmx.pipeline != 0, true, true, false, n_heads, table != NULL, bins, es);
+    if (table) {
+        kp.flags = HTP_FA_FLAG_INDEXED_BIAS | (es == 4 ? HTP_FA_FLAG_BIAS_F32 : 0);
+        kp.n_bins = bins;
+    }
+    if (use_hvx) {
+        kp.kernel_type = HTP_FA_KERNEL_HVX;
+        kp.Br = 1;
+        kp.Bc = 64;
+        kp.n_kv_blocks = (nek1 + 63) / 64;
+        kp.scale = scale;
+        kp.n_hvx = n_hvx;
+        kp.u.hvx.size_q_row_padded = hex_round_up(D * sizeof(float), 128);
+        kp.u.hvx.size_k_row_padded = kp.u.hvx.size_v_row_padded = hex_round_up(D * sizeof(__fp16), 128);
+        kp.u.hvx.src0_div21 = init_fastdiv_values(n_heads * M);
+        kp.u.hvx.src0_div1 = init_fastdiv_values(M);
+        kp.broadcast_rk2 = kp.broadcast_rv2 = init_fastdiv_values(G);
+        kp.vtcm_size = hvx_fa_compute_vtcm_usage_ex(D, D, true, true, false, n_heads, n_hvx, true, bins, es);
+    }
     if (kp.vtcm_size > vtcm_budget) {
         return -2;
     }
@@ -788,13 +810,15 @@ static int run_hmx_fa_q8(
     octx.src[1]    = &tk;
     octx.src[2]    = &tv;
     octx.src[3]    = &tm;
+    octx.src[6]    = table;
+    octx.src[7]    = indices;
     octx.dst       = &td;
     memcpy(octx.kernel_params, &kp, sizeof(kp));
 
     memset(dst_out, 0, (size_t) M * n_heads * D * sizeof(float));
 
     const uint64_t t0 = hexagon_sim_read_pcycles();
-    const int      st = hmx_flash_attn_ext(&octx);
+    const int      st = use_hvx ? op_flash_attn_ext(&octx) : hmx_flash_attn_ext(&octx);
     const uint64_t dt = hexagon_sim_read_pcycles() - t0;
 
     if (st != HTP_STATUS_OK || dq.h != dq.t || g_hmx_q.head != g_hmx_q.tail || dq.overflows != 0u) {
@@ -813,6 +837,74 @@ static int run_hmx_fa_q8(
     stats->Br              = (uint32_t) Br;
     stats->Bc              = (uint32_t) Bc;
     return 0;
+}
+
+static int run_hmx_fa_q8(
+        uint8_t * vtcm_base, size_t vtcm_budget, uint32_t n_hvx,
+        uint32_t M, uint32_t G, uint32_t n_kv_heads, uint32_t D, uint32_t nek1,
+        uint32_t dma_cap_override, float max_bias, float * dst_out, run_stats_t * stats) {
+    return run_fa_q8(vtcm_base, vtcm_budget, n_hvx, M, G, n_kv_heads, D, nek1,
+                     dma_cap_override, max_bias, dst_out, stats, NULL, NULL);
+}
+
+// QK = 0, equal counts of V = +/-1, and scores = +/-b give an exact mean of tanh(b).
+// Swap the two bins per token and vary b by head to detect wrong DMA offsets.
+static void test_indexed_bias(uint8_t * vtcm_base, size_t budget, uint32_t n_hvx) {
+    enum { M = 3, G = 4, D = 128, S = 192, B = 65 };
+    static int32_t bins[M][S] __attribute__((aligned(128)));
+    static float table[M][G][B] __attribute__((aligned(128)));
+    static __fp16 half[M][G][B] __attribute__((aligned(128)));
+    const struct htp_tensor idx = {
+        .data = (dma_addr_t) (uintptr_t) bins, .type = HTP_TYPE_I32,
+        .ne = { S, M, 1, 1 }, .nb = { 4, S * 4, M * S * 4, M * S * 4 },
+    };
+    memset(g_q_f32, 0, sizeof(float) * M * G * D);
+    memset(g_k_q8, 0, S * (D / 32) * sizeof(block_q8_0));
+    memset(g_mask_f16, 0, sizeof(__fp16) * S * M);
+    for (int k = 0; k < S; ++k) {
+        const int sign = ((k + k / 32) & 1) ? 1 : -1;
+        for (int j = 0; j < D / 32; ++j) {
+            block_q8_0 * v = (block_q8_0 *) g_v_q8 + k * (D / 32) + j;
+            v->d = 0x3c00; // FP16 1
+            memset(v->qs, sign, sizeof(v->qs));
+        }
+        for (int q = 0; q < M; ++q) {
+            bins[q][k] = ((sign > 0) ^ (q & 1)) ? B - 1 : 0;
+        }
+    }
+    for (int q = 0; q < M; ++q) {
+        for (int h = 0; h < G; ++h) {
+            const float b = (1 + q * G + h) * 0.125f;
+            table[q][h][0] = half[q][h][0] = -b;
+            table[q][h][B - 1] = half[q][h][B - 1] = b;
+        }
+    }
+    for (unsigned rows = 1; rows <= M; rows += 2) {
+        for (unsigned es = 2; es <= 4; es += 2) {
+            struct htp_tensor tab = {
+                .data = (dma_addr_t) (uintptr_t) (es == 4 ? (void *) table : (void *) half),
+                .type = es == 4 ? HTP_TYPE_F32 : HTP_TYPE_F16,
+                .ne = { B, G, rows, 1 }, .nb = { es, B * es, G * B * es, rows * G * B * es },
+            };
+            struct htp_tensor ids = idx;
+            ids.ne[1] = rows;
+            run_stats_t stats;
+            int rc = run_fa_q8(vtcm_base, budget, n_hvx, rows, G, 1, D, S, 256, 0.0f, g_dst_a, &stats, &tab, &ids);
+            CHECK(rc == 0, "indexed FA status=%d", rc);
+            float err = 0;
+            for (unsigned q = 0; q < rows; ++q) {
+                for (unsigned h = 0; h < G; ++h) {
+                    const float ref = tanhf(table[q][h][bins[q][1]]);
+                    for (unsigned d = 0; d < D; ++d) {
+                        const float got = g_dst_a[(q * G + h) * D + d];
+                        err = isfinite(got) ? fmaxf(err, fabsf(got - ref)) : INFINITY;
+                    }
+                }
+            }
+            printf("indexed bias %s F%u max error %.6f\n", rows == 1 ? "HVX" : "HMX", es * 8, err);
+            CHECK(err < 0.005f, "indexed bias mismatch");
+        }
+    }
 }
 
 // ============================================================================
@@ -963,9 +1055,12 @@ static void test_sparse_chunk_uncap_packing(uint8_t * vtcm_base) {
 int main(int argc, char ** argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     bool mode_bench = false;
+    bool indexed_only = false;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--bench") == 0) {
             mode_bench = true;
+        } else if (strcmp(argv[i], "--indexed") == 0) {
+            indexed_only = true;
         }
     }
     g_fast_hmx_bench = mode_bench;
@@ -988,6 +1083,14 @@ int main(int argc, char ** argv) {
     if (!g_ddr_spad || !g_q_f32 || !g_k_q8 || !g_v_q8 || !g_mask_f16 || !g_dst_a || !g_dst_b) {
         printf("FAIL: memalign OOM\n");
         return 1;
+    }
+
+    if (!mode_bench) {
+        test_indexed_bias(vtcm_base, vtcm_budget, n_hvx);
+        if (indexed_only) {
+            printf("test-fa-longctx-sim (arch=v%d, indexed): %s\n", __HVX_ARCH__, g_failures ? "FAIL" : "PASS");
+            return g_failures != 0;
+        }
     }
 
     // [1] D=128 aligned Q8_0 K & V interleave

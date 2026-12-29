@@ -393,6 +393,9 @@ struct llama_context {
     llama_dflash_a4_state       & dflash_a4()       { return dflash_a4_state; }
     const llama_dflash_a4_state & dflash_a4() const { return dflash_a4_state; }
 
+    void set_dspark_rnn_state(const float * data, int32_t n_embd, int32_t n_rows);
+    const llama_dspark_rnn_state & dspark_rnn() const { return dspark_rnn_state; }
+
     // DSpine2 per-step draft state & runner
     llama_dspine_step_state       & dspine_step()       { return dspine_step_state; }
     const llama_dspine_step_state & dspine_step() const { return dspine_step_state; }
@@ -653,7 +656,7 @@ public:
     // can reuse the llm_graph_result instance of the context (for example to update a memory module)
     llm_graph_result * get_gf_res_reserve() const;
 
-    // returns the result of ggml_backend_sched_graph_compute_async execution
+    // Includes the completion status when shared Inkling inputs require a wait.
     ggml_status graph_compute(ggml_cgraph * gf, bool batched);
 
     // reserve a graph with a dummy ubatch of the specified size
@@ -910,6 +913,7 @@ private:
     // pointers and buffer types used for the compute buffer of each backend
     std::vector<ggml_backend_t>             backend_ptrs;
     std::vector<ggml_backend_buffer_type_t> backend_buft;
+    bool sync_inkling_inputs = false;
     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
 
     struct graph_cache_entry {

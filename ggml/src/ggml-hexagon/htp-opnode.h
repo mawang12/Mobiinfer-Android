@@ -127,6 +127,24 @@ struct htp_opnode {
         return outputs;
     }
 
+    // Preserve positional inputs, including holes before FLASH_ATTN_EXT bias and indices.
+    // The batch owns o.flags and the tensor-to-buffer mapping.
+    template <typename AddTensor>
+    void pack_desc(htp_op_desc & o, AddTensor add_tensor) const {
+        static_assert(HTP_OP_MAX_INPUTS >= GGML_MAX_SRC, "HTP must represent all ggml input slots");
+        memcpy(o.params, params, sizeof(o.params));
+        memcpy(o.kernel_params, kernel_params, sizeof(o.kernel_params));
+        o.opcode = opcode;
+
+        for (unsigned int i = 0; i < HTP_OP_MAX_INPUTS; i++) {
+            o.src[i] = (i < inputs.size() && inputs[i]) ? add_tensor(inputs[i]) : UINT16_MAX;
+        }
+
+        for (unsigned int i = 0; i < HTP_OP_MAX_OUTPUTS; i++) {
+            o.dst[i] = (i < outputs.size() && outputs[i]) ? add_tensor(outputs[i]) : UINT16_MAX;
+        }
+    }
+
     template <typename T>
     T * kparams() {
         static_assert(sizeof(T) <= sizeof(kernel_params), "kparams size exceeds HTP_OP_MAX_KERN_PARAMS");

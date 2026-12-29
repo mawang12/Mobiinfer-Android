@@ -8488,6 +8488,34 @@ void ggml_compute_forward_top_k(
     }
 }
 
+// Keep the online softmax numerator in FP32 like the denominator and the
+// tiled kernel. Rounding the running sum to FP16 at each key loses small
+// contributions on long contexts. Widen V on load without staging a row.
+static inline void ggml_fa_mad_f16_f32(int64_t n, float * GGML_RESTRICT acc, const ggml_fp16_t * GGML_RESTRICT v, float weight) {
+    int64_t i = 0;
+#if defined(__AVX512F__)
+    const __m512 w = _mm512_set1_ps(weight);
+    for (; i + 16 <= n; i += 16) {
+        const __m512 x = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (v + i)));
+        _mm512_storeu_ps(acc + i, _mm512_fmadd_ps(w, x, _mm512_loadu_ps(acc + i)));
+    }
+#elif defined(__AVX__) && defined(__F16C__)
+    const __m256 w = _mm256_set1_ps(weight);
+    for (; i + 8 <= n; i += 8) {
+        const __m256 x = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (v + i)));
+        _mm256_storeu_ps(acc + i, _mm256_add_ps(_mm256_loadu_ps(acc + i), _mm256_mul_ps(w, x)));
+    }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+    for (; i + 4 <= n; i += 4) {
+        const float32x4_t x = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(v + i)));
+        vst1q_f32(acc + i, vfmaq_n_f32(vld1q_f32(acc + i), x, weight));
+    }
+#endif
+    for (; i < n; ++i) {
+        acc[i] += GGML_CPU_FP16_TO_FP32(v[i]) * weight;
+    }
+}
+
 static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const ggml_compute_params * params,
         ggml_tensor * dst,
@@ -8572,6 +8600,11 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     GGML_ASSERT((                            q_to_vec_dot) && "fattn: unsupported K-type");
     GGML_ASSERT((v->type == GGML_TYPE_F32 || v_to_float  ) && "fattn: unsupported V-type");
 
+    // Indexed bias can give many keys very similar scores. Keep the unnormalized
+    // numerator in FP32 across all keys, including within each split-KV chunk.
+    // Preserve the existing non-indexed path (e.g. DSPine draft scoring).
+    const bool use_f16_acc = v->type == GGML_TYPE_F16 && bias == nullptr;
+
     int ith = params->ith;
 
     for (int ir = ir0; ir < ir1; ++ir) {
@@ -8591,7 +8624,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         ggml_fp16_t * VKQ16 = (ggml_fp16_t *) (VKQ32 + 1*DV); // (temporary) FP16 VKQ accumulator
         ggml_fp16_t * Q_q   = (ggml_fp16_t *) (VKQ32 + 2*DV); // (temporary) buffer for Q converted to quantized/FP16
 
-        if (v->type == GGML_TYPE_F16) {
+        if (use_f16_acc) {
             memset(VKQ16, 0, DV*sizeof(ggml_fp16_t));
         } else {
             memset(VKQ32, 0, DV*sizeof(float));
@@ -8649,7 +8682,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 
             const char * v_data = ((const char *) v->data + (ic*nbv1 + iv2*nbv2 + iv3*nbv3));
 
-            if (v->type == GGML_TYPE_F16) {
+            if (use_f16_acc) {
                 if (s > M) {
                     // s is new maximum, ms < 1.0f, vs == expf(s - s) == 1.0f
                     M = s;
@@ -8678,7 +8711,9 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
                 }
 
                 // V += v*expf(s - M)
-                if (v_to_float) {
+                if (v->type == GGML_TYPE_F16) {
+                    ggml_fa_mad_f16_f32(DV, VKQ32, (const ggml_fp16_t *) v_data, vs);
+                } else if (v_to_float) {
                     v_to_float(v_data, V32, DV);
                     ggml_vec_mad_f32(DV, VKQ32, V32, vs);
                 } else {
@@ -8690,7 +8725,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
             S = S*ms + vs; // scale and increment sum with partial sum
         }
 
-        if (v->type == GGML_TYPE_F16) {
+        if (use_f16_acc) {
             for (int64_t d = 0; d < DV; ++d) {
                 VKQ32[d] = GGML_CPU_FP16_TO_FP32(VKQ16[d]);
             }

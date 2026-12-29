@@ -14,18 +14,20 @@
 
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "ggml-backend-impl.h"
 #include "ggml-cpp.h"
 #include "gguf.h"
 #include "llama.h"
 #include "llama-cpp.h"
-#include "common.h"
 
 #include "../src/llama-arch.h"
+#include "../src/llama-context.h"
 #include "../src/llama-ext.h"
 #include "../src/llama-model.h"
 #include "../src/llama-moe-experts.h"
 #include "../src/llama-moe-model-spec.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -68,6 +70,7 @@ struct synth_cfg {
     uint32_t head_dim          = 16;
     uint32_t n_expert          = 8;
     uint32_t n_expert_used     = 2;
+    uint32_t n_slots           = 4;
     uint32_t n_relative        = 4;
     uint32_t n_relative_extent = 16;
     uint32_t n_swa             = 8;
@@ -170,6 +173,7 @@ static void write_synthetic_gguf_and_experts(
         tok_ptrs[i] = tok_strs[i].c_str();
     }
     gguf_set_arr_str(gctx.get(), "tokenizer.ggml.tokens", tok_ptrs.data(), tok_ptrs.size());
+    gguf_set_arr_str(gctx.get(), "tokenizer.ggml.merges", nullptr, 0);
     gguf_set_val_u32(gctx.get(), "tokenizer.ggml.bos_token_id", 0);
     gguf_set_val_u32(gctx.get(), "tokenizer.ggml.eos_token_id", 1);
 
@@ -383,7 +387,7 @@ static void write_synthetic_gguf_and_experts(
 
 struct run_result {
     std::vector<llama_token> tokens;
-    std::vector<float>       last_logits;
+    std::vector<float>       logits;
     bool                     layer_inp_ok = false;
 };
 
@@ -395,13 +399,16 @@ static run_result run_prefill_and_decode(
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx           = cfg.n_ctx;
     cparams.n_batch         = 16;
-    cparams.n_ubatch        = 16;
+    cparams.n_ubatch        = cfg.n_slots / cfg.n_expert_used; // bound distinct experts per microbatch
     cparams.n_threads       = 2;
     cparams.n_threads_batch = 2;
     cparams.flash_attn_type = fa_type;
 
     llama_context_ptr ctx(llama_init_from_model(model, cparams));
-    CHECK(ctx != nullptr);
+    if (!ctx) {
+        throw std::runtime_error("failed to initialize Inkling context");
+    }
+    CHECK(ctx->get_cparams().flash_attn == (fa_type == LLAMA_FLASH_ATTN_TYPE_ENABLED));
 
     if (check_layer_inp) {
         // Test DSpark/DFlash2 target feature extraction across prelude (0), mid-loop (5), and final norm (n_layer == 10).
@@ -410,18 +417,16 @@ static run_result run_prefill_and_decode(
         llama_set_embeddings_layer_inp(ctx.get(), cfg.n_logical, true);
     }
 
-    const std::vector<llama_token> prompt = { 0, 5, 11, 23, 37, 42 };
+    std::vector<llama_token> prompt = { 0, 5, 11, 23, 37, 42 };
     const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
     CHECK(n_vocab == (int32_t) cfg.n_vocab_unpadded);
 
     run_result out;
 
     // 1. Multi-token prefill
-    llama_batch batch = llama_batch_init(16, 0, 1);
-    for (size_t i = 0; i < prompt.size(); ++i) {
-        common_batch_add(batch, prompt[i], (llama_pos) i, { 0 }, i + 1 == prompt.size());
+    if (llama_decode(ctx.get(), llama_batch_get_one(prompt.data(), (int32_t) prompt.size())) != 0) {
+        throw std::runtime_error("Inkling prefill failed");
     }
-    CHECK(llama_decode(ctx.get(), batch) == 0);
 
     if (check_layer_inp) {
         bool all_ok = true;
@@ -449,7 +454,10 @@ static run_result run_prefill_and_decode(
     }
 
     auto pick_greedy = [&](const float * logits) -> llama_token {
-        CHECK(logits != nullptr);
+        if (!logits) {
+            throw std::runtime_error("missing Inkling logits");
+        }
+        out.logits.insert(out.logits.end(), logits, logits + n_vocab);
         llama_token best = 0;
         float best_v = logits[0];
         bool any_nonzero = false;
@@ -467,25 +475,150 @@ static run_result run_prefill_and_decode(
         return best;
     };
 
-    const float * lg0 = llama_get_logits_ith(ctx.get(), (int32_t) prompt.size() - 1);
+    const float * lg0 = llama_get_logits_ith(ctx.get(), -1);
     llama_token next = pick_greedy(lg0);
     out.tokens.push_back(next);
 
     // 2. Multi-step autoregressive decode (6 decode steps, crossing SWA window boundary n_swa=8)
     for (int step = 0; step < 6; ++step) {
-        common_batch_clear(batch);
-        common_batch_add(batch, next, (llama_pos) (prompt.size() + (size_t) step), { 0 }, true);
-        CHECK(llama_decode(ctx.get(), batch) == 0);
-        const float * lg = llama_get_logits_ith(ctx.get(), 0);
-        next = pick_greedy(lg);
-        out.tokens.push_back(next);
-        if (step == 5) {
-            out.last_logits.assign(lg, lg + n_vocab);
+        if (llama_decode(ctx.get(), llama_batch_get_one(&next, 1)) != 0) {
+            throw std::runtime_error("Inkling decode failed");
         }
+        next = pick_greedy(llama_get_logits_ith(ctx.get(), -1));
+        out.tokens.push_back(next);
     }
 
-    llama_batch_free(batch);
     return out;
+}
+
+// Keep this independent of the FA/dense model comparison. With QK = 0, an equal
+// number of V = +/-1, scores +/-b and one zero sink, the result is analytic.
+static void test_indexed_fa_f16_accumulation() {
+    ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+    if (!cpu) {
+        throw std::runtime_error("CPU backend unavailable");
+    }
+    constexpr int d = 32, nk = 1024, nh = 3;
+    // Single-token split KV, short prefill and tiled prefill.
+    for (int nq : {1, 7, 64}) {
+        ggml_context_ptr ctx(ggml_init({1024 * 1024, nullptr, true}));
+        auto * q = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, d, nq, nh);
+        auto * k = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, d, nk);
+        auto * v = ggml_dup_tensor(ctx.get(), k);
+        auto * mask = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, nk, nq);
+        auto * sinks = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, nh);
+        auto * bias = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, 2, nh, nq);
+        auto * ids = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, nk, nq);
+        auto * out = ggml_flash_attn_ext(ctx.get(), q, k, v, mask, 1.f, 0.f, 0.f);
+        ggml_flash_attn_ext_set_sinks(out, sinks);
+        ggml_flash_attn_ext_set_bias(out, bias, ids);
+        auto * graph = ggml_new_graph_custom(ctx.get(), 32, false);
+        ggml_build_forward_expand(graph, out);
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), cpu.get()));
+        if (!buf) {
+            throw std::runtime_error("CPU FA allocation failed");
+        }
+        ggml_backend_buffer_clear(buf.get(), 0);
+        for (int i = 0; i < nk; ++i) {
+            std::fill_n((ggml_fp16_t *) v->data + i*d, d, ggml_fp32_to_fp16(i%2 ? 1.f : -1.f));
+            for (int r = 0; r < nq; ++r) {
+                ((int32_t *) ids->data)[r*nk + i] = (i + r) % 2;
+            }
+        }
+        for (int i = 0; i < nq*nh; ++i) {
+            const float b = (i%nh + 1)*0.25f;
+            ((float *) bias->data)[2*i    ] = -b;
+            ((float *) bias->data)[2*i + 1] =  b;
+        }
+        if (ggml_backend_graph_compute(cpu.get(), graph) != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error("CPU indexed FA failed");
+        }
+        float max_err = 0;
+        for (int i = 0; i < nq*nh; ++i) {
+            const float b = (i/nh%2 ? -1.f : 1.f)*(i%nh + 1)*0.25f;
+            const float ref = std::sinh(b)/(std::cosh(b) + 1.f/nk);
+            for (int j = 0; j < d; ++j) {
+                const float err = std::fabs(((float *) out->data)[i*d + j] - ref);
+                max_err = std::isfinite(err) ? std::max(max_err, err) : INFINITY;
+            }
+        }
+        std::printf("info indexed FA F16 nq=%d nk=%d max error = %.6e\n", nq, nk, (double) max_err);
+        CHECK(max_err < 5e-3f);
+    }
+}
+
+// Delay the completion of one KV index read until the next scheduler wait.
+// The CPU still computes the real graph. No thread races or timing assumptions
+// are needed to detect a new microbatch overwriting a pending read.
+static void test_shared_input_lifetime(const fs::path & path, llama_model_params mp) {
+    struct pending_read {
+        const void * address = nullptr;
+        int64_t index = -1;
+        int submitted = 0;
+        int overwritten = 0;
+        decltype(ggml_backend_i::graph_compute) compute = nullptr;
+    };
+    static pending_read probe;
+    probe = {};
+
+    auto * cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    auto dev = *cpu;
+    dev.iface.get_props = [](ggml_backend_dev_t, ggml_backend_dev_props * props) {
+        ggml_backend_dev_get_props(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), props);
+        props->caps.async = true;
+    };
+    dev.iface.init_backend = [](ggml_backend_dev_t d, const char * params) {
+        auto * b = ggml_backend_dev_init(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), params);
+        b->device = d;
+        probe.compute = b->iface.graph_compute;
+        b->iface.synchronize = [](ggml_backend_t) { probe.address = nullptr; };
+        b->iface.graph_compute = [](ggml_backend_t backend, ggml_cgraph * gf) {
+            for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+                const ggml_tensor * t = ggml_graph_node(gf, i);
+                if (t->op != GGML_OP_SET_ROWS || t->src[1]->type != GGML_TYPE_I64) {
+                    continue;
+                }
+                auto * idx = t->src[1];
+                int64_t pos;
+                std::memcpy(&pos, idx->data, sizeof(pos));
+                if (probe.address == idx->data && pos != probe.index) {
+                    ++probe.overwritten;
+                }
+                probe.address = idx->data;
+                probe.index = pos;
+                ++probe.submitted;
+                break;
+            }
+            return probe.compute(backend, gf);
+        };
+        return b;
+    };
+    ggml_backend_dev_t devices[] = { &dev, nullptr };
+    mp.devices = devices;
+    llama_model_ptr model(llama_model_load_from_file(path.c_str(), mp));
+    CHECK(model);
+    if (!model) {
+        return;
+    }
+
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 256;
+    cp.n_batch = 16;
+    cp.n_ubatch = 2;
+    cp.n_threads = cp.n_threads_batch = 2;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+    CHECK(ctx);
+    if (!ctx) {
+        return;
+    }
+    llama_token tokens[] = {0, 5, 11, 23, 37, 42, 51, 9};
+    CHECK(llama_decode(ctx.get(), llama_batch_get_one(tokens, 8)) == 0);
+    llama_synchronize(ctx.get());
+    std::fprintf(stderr, "Shared input test: %d KV submissions, %d overwrites before completion\n",
+                 probe.submitted, probe.overwritten);
+    CHECK(probe.submitted == 4);
+    CHECK(probe.overwritten == 0);
 }
 
 int main() {
@@ -506,12 +639,17 @@ int main() {
     } cleanup{ tmp_root };
 
     try {
+        test_indexed_fa_f16_accumulation();
         std::vector<expert_blob> blobs;
         write_synthetic_gguf_and_experts(cfg, gguf_path, experts_dir, blobs);
 
         // --- Part 1: Self-contained GGUF load + metadata/spec verification ---
         llama_model_params mparams = llama_model_default_params();
         mparams.n_gpu_layers = 0;
+        // Raw preadv slots require CPU-addressable rows. Use the same layout for both runs.
+        mparams.use_extra_bufts = false;
+        mparams.use_mmap = false;
+        mparams.load_mode = LLAMA_LOAD_MODE_NONE;
         llama_model_ptr model(llama_model_load_from_file(gguf_path.c_str(), mparams));
         CHECK(model != nullptr);
         if (!model) {
@@ -544,6 +682,8 @@ int main() {
             CHECK(decl.at(ip) != nullptr && !decl.at(ip)->has_shared);
         }
 
+        test_shared_input_lifetime(gguf_path, mparams);
+
         // --- Part 2: Prefill + multi-step decode (FA ON, FA ON repeat determinism, FA OFF parity) ---
         const auto run_fa_1 = run_prefill_and_decode(model.get(), cfg, LLAMA_FLASH_ATTN_TYPE_ENABLED,  true);
         const auto run_fa_2 = run_prefill_and_decode(model.get(), cfg, LLAMA_FLASH_ATTN_TYPE_ENABLED,  false);
@@ -551,16 +691,14 @@ int main() {
 
         CHECK(run_fa_1.layer_inp_ok);
         CHECK(run_fa_1.tokens == run_fa_2.tokens);
-        CHECK(run_fa_1.last_logits.size() == run_fa_2.last_logits.size());
-        for (size_t i = 0; i < run_fa_1.last_logits.size(); ++i) {
-            CHECK(run_fa_1.last_logits[i] == run_fa_2.last_logits[i]);
-        }
+        CHECK(run_fa_1.logits == run_fa_2.logits);
 
         // Compare FA-enabled vs FA-disabled (indexed rel_pos bias in FA vs dense fallback)
         float max_fa_diff = 0.0f;
-        CHECK(run_fa_1.last_logits.size() == run_nofa.last_logits.size());
-        for (size_t i = 0; i < run_fa_1.last_logits.size(); ++i) {
-            max_fa_diff = std::max(max_fa_diff, std::fabs(run_fa_1.last_logits[i] - run_nofa.last_logits[i]));
+        CHECK(run_fa_1.tokens == run_nofa.tokens);
+        CHECK(run_fa_1.logits.size() == run_nofa.logits.size());
+        for (size_t i = 0; i < run_fa_1.logits.size(); ++i) {
+            max_fa_diff = std::max(max_fa_diff, std::fabs(run_fa_1.logits[i] - run_nofa.logits.at(i)));
         }
         std::printf("info inkling2-loop-moe: FA vs non-FA max |dlogit| = %.6e\n", (double) max_fa_diff);
         CHECK(max_fa_diff < 5e-3f);
@@ -594,10 +732,9 @@ int main() {
 
         // Load with external MoE slot bank (moe_slot_bank = 4 < n_expert = 8 to force live eviction/reload
         // across all 3 loop passes over the shared physical core layers 2 and 3!)
-        llama_model_params ext_mparams = llama_model_default_params();
-        ext_mparams.n_gpu_layers     = 0;
+        llama_model_params ext_mparams = mparams;
         ext_mparams.moe_experts_path = experts_dir.c_str();
-        ext_mparams.moe_slot_bank    = 4;
+        ext_mparams.moe_slot_bank    = cfg.n_slots;
         llama_model_ptr ext_model(llama_model_load_from_file(gguf_path.c_str(), ext_mparams));
         CHECK(ext_model != nullptr);
         if (ext_model) {
@@ -607,12 +744,12 @@ int main() {
             const auto run_ext = run_prefill_and_decode(ext_model.get(), cfg, LLAMA_FLASH_ATTN_TYPE_ENABLED, false);
             CHECK(run_ext.tokens == run_fa_1.tokens);
             float max_ext_diff = 0.0f;
-            CHECK(run_ext.last_logits.size() == run_fa_1.last_logits.size());
-            for (size_t i = 0; i < run_ext.last_logits.size(); ++i) {
-                max_ext_diff = std::max(max_ext_diff, std::fabs(run_ext.last_logits[i] - run_fa_1.last_logits[i]));
+            CHECK(run_ext.logits.size() == run_fa_1.logits.size());
+            for (size_t i = 0; i < run_ext.logits.size(); ++i) {
+                max_ext_diff = std::max(max_ext_diff, std::fabs(run_ext.logits[i] - run_fa_1.logits.at(i)));
             }
-            std::printf("info inkling2-loop-moe: self-contained vs external-MoE(slots=4) max |dlogit| = %.6e\n",
-                    (double) max_ext_diff);
+            std::printf("info inkling2-loop-moe: self-contained vs external-MoE(slots=%u) max |dlogit| = %.6e\n",
+                    cfg.n_slots, (double) max_ext_diff);
             CHECK(max_ext_diff < 1e-4f);
         }
     } catch (const std::exception & err) {

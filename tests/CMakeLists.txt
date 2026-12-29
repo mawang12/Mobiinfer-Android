@@ -312,6 +312,7 @@ llama_build_and_test(test-thread-safety.cpp ARGS -m "${MODEL_DEST}" -ngl 99 -p "
 set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
 
 llama_build_and_test(test-arg-parser.cpp)
+target_link_libraries(test-arg-parser PRIVATE cpp-httplib Threads::Threads)
 llama_build_and_test(test-load-mode-params.cpp)
 target_compile_features(test-load-mode-params PRIVATE cxx_std_17)
 
@@ -527,6 +528,15 @@ target_link_libraries(test-moe-compute PRIVATE llama ggml)
 target_compile_features(test-moe-compute PRIVATE cxx_std_17)
 llama_test(test-moe-compute)
 set_tests_properties(test-moe-compute PROPERTIES TIMEOUT 30)
+
+if (UNIX)
+    add_executable(test-inkling2-loop-moe test-inkling2-loop-moe.cpp)
+    target_include_directories(test-inkling2-loop-moe PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
+    target_link_libraries(test-inkling2-loop-moe PRIVATE llama ggml)
+    target_compile_features(test-inkling2-loop-moe PRIVATE cxx_std_17)
+    llama_test(test-inkling2-loop-moe)
+    set_tests_properties(test-inkling2-loop-moe PROPERTIES TIMEOUT 60)
+endif()
 
 foreach(test IN ITEMS test-moe-fixture-a test-moe-fixture-b)
     add_executable(${test} ${test}.cpp)

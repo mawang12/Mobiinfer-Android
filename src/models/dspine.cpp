@@ -2842,7 +2842,6 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
         inp->t_res_ctx_5 = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, H, n_layer);
         ggml_set_input(inp->t_res_ctx_5);
     }
-    inp->t_gdn_bnd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, H, 6);
     if (qsa_fa_mode < 2) {
         inp->t_qsa_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_tot_kv, B);
         ggml_set_input(inp->t_qsa_mask);
@@ -2852,7 +2851,6 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
         ggml_set_input(inp->t_qsa_mask_f16);
     }
     ggml_set_input(inp->t_pos);
-    ggml_set_input(inp->t_gdn_bnd);
 
     if (!no_bridge) {
         inp->t_qsp_alibi = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, B, B, qsp_nh);
@@ -3202,6 +3200,11 @@ llama_model_dspine::graph::graph(const llama_model & model, const llm_graph_para
 
         // 2B. CLSM GDN Reader (L2: readonly, L3 & L4: inblock_wy) + CLSM Gate
         if (gmode > 0) {
+            // QSA-only drafts have no graph consumer or backing buffer for this input.
+            if (inp->t_gdn_bnd == nullptr) {
+                inp->t_gdn_bnd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, H, 6);
+                ggml_set_input(inp->t_gdn_bnd);
+            }
             const int32_t g_lid = ds.gdn_target_layers[li];
             ggml_tensor * bnd_x = (g_lid == gdn_lid_0)
                     ? ggml_view_2d(ctx0, inp->t_gdn_bnd, H, 3, (size_t) H * sizeof(float), 0)

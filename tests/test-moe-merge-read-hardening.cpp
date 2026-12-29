@@ -72,6 +72,12 @@ static void test_truth_table() {
             ++failures;
         }
     }
+    // Inkling-2-Mini IQ4_NL/Q4_0 fused gate/up + down, without padding the wire format.
+    constexpr size_t stride = 2985984 + 1492992;
+    CHECK(!h::span_needs_buffered_fallback(true, stride, stride, 512));
+    CHECK(h::span_needs_buffered_fallback(true, 0, stride, 4096));
+    CHECK(h::span_needs_buffered_fallback(true, stride, 2 * stride, 4096));
+    CHECK(!h::span_needs_buffered_fallback(true, 2 * stride, 2 * stride, 4096));
     std::printf("ok   truth table (%zu cases)\n", sizeof(cases) / sizeof(cases[0]));
 }
 

@@ -115,8 +115,6 @@ evict_override parse_evict_spec(const char * v, const char * what);
 evict_override evict_policy_from_cfg(const llama_moe_env_config & cfg);
 std::unordered_map<int32_t, evict_override> evict_layers_from_cfg(const llama_moe_env_config & cfg);
 
-extern std::atomic<bool> g_o_direct_ok;
-
 void moe_set_io_demand_priority(bool enabled);
 void moe_configure_io_worker_thread(const char * thread_name, bool pin_non_prime, int io_nice);
 
@@ -544,7 +542,7 @@ struct moe_handoff_lock_scope {
 };
 
 
-bool probe_o_direct(const std::string & path);
+size_t probe_o_direct_alignment(const std::string & path);
 
 using metal_buf_fn = bool (*)(ggml_backend_buffer_t);
 metal_buf_fn lookup_metal_buf_fn(ggml_backend_buffer_t buf, const char * name);
@@ -904,8 +902,9 @@ struct llama_moe_slot_runtime::impl {
     using q4_self_io = llama_moe_detail::q4_self_io;
     // Per-instance snapshot of all LLAMA_MOE_* environment variables (parsed once at ctor).
     llama_moe_env_config env = llama_moe_env_config::from_env();
+    size_t direct_alignment = 0; // probed for this expert pack before starting I/O workers
     bool moe_o_direct() const {
-        return llama_moe_detail::g_o_direct_ok.load(std::memory_order_relaxed) && env.o_direct_mode == 1;
+        return direct_alignment != 0 && env.o_direct_mode == 1;
     }
     bool slot_manager_enabled() const {
         return env.expert_ready;
